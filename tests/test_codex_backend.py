@@ -7,12 +7,15 @@ adapted to use this interpreter, rather than exec a new temporary shebang.
 """
 import base64
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -20,9 +23,15 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wechat_bridge.backends._codex_protocol import (
-    CodexConfig, CodexRun, RunRequest, SessionRef,
+    CodexConfig, CodexRun, RunRequest, SessionRef, StdioTransport, _safe_summary,
 )
 from wechat_bridge.backends.codex import create_backend
+
+
+REVIEW_PHRASES = (
+    "api key rotation scheduled", "run token rotation",
+    "the api key is documented", "password reset email sent",
+)
 
 
 FAKE_SERVER = r'''
@@ -92,12 +101,17 @@ def request_approval():
                  "GITHUB_TOKEN", "CODEX_THREAD_ID", "HOME", "PATH"]}))
 (root / "argv.json").write_text(json.dumps(sys.argv[1:]))
 
+if mode == "config_ready":
+    send({"method": "fixture/ready"})
+
 for line in sys.stdin:
     frame = json.loads(line)
     with log.open("a") as stream:
         stream.write(json.dumps(frame) + "\n")
     method = frame.get("method")
     if method == "initialize":
+        if mode == "stall_initialize":
+            continue
         reply(frame, {"userAgent": "synthetic-app-server"})
     elif method == "initialized":
         pass
@@ -192,13 +206,10 @@ for line in sys.stdin:
         if len(parallel_decisions) == 1 and mode == "parallel_error_approval":
             event("error", {"threadId": thread_id, "turnId": turn_id,
                 "willRetry": False, "error": {"message": "synthetic parallel failure"}})
-            (root / "parallel-followup-ready").write_text("error")
         elif len(parallel_decisions) == 1 and mode == "parallel_resolved_approval":
             event("serverRequest/resolved", {"requestId": parallel_ids[1]})
-            (root / "parallel-followup-ready").write_text("resolved")
         elif len(parallel_decisions) == 1 and mode == "parallel_terminal_approval":
             terminal(text="Synthetic early completion")
-            (root / "parallel-followup-ready").write_text("terminal")
         elif len(parallel_decisions) == 2:
             terminal(text="Decisions: " + ",".join(parallel_decisions))
     elif frame.get("id") == "approval-a" and "result" in frame:
@@ -230,7 +241,7 @@ class FakeCodexCase(unittest.TestCase):
             # its first Python instruction. The fake needs this interpreter,
             # not a kernel shebang launch; all real stdio/process options stay.
             if isinstance(argv, (list, tuple)) and argv and argv[0] == str(self.fake):
-                argv = [sys.executable, *argv]
+                argv = [sys.executable, "-I", "-S", *argv]
             return real_popen(argv, *args, **kwargs)
 
         fake_launcher = patch("wechat_bridge.backends._codex_protocol.subprocess.Popen",
@@ -426,10 +437,30 @@ class CodexProtocolTests(FakeCodexCase):
         for config in ({"notify": ["synthetic-notifier"]},
                        {"shell_environment_policy": {"set": {"SYNTHETIC_SECRET": "synthetic-value"}}}):
             with self.subTest(config=config):
-                result = self.drain(self.start(options={"config": config}))
+                # Synchronize only the synthetic interpreter bootstrap. The
+                # real initialize/config RPCs still share the original budget.
+                run = self.make_run("config_ready", options={"config": config})
+                overrides = run._config_overrides()
+                transport = StdioTransport(run.config, run.cwd, overrides)
+                self.addCleanup(lambda t=transport: t.close() if not t.closed.is_set() else None)
+                self.assertEqual(transport.receive(2), {"method": "fixture/ready"})
+                offset = len(self.requests())
+                with patch("wechat_bridge.backends._codex_protocol.StdioTransport",
+                           return_value=transport) as launch:
+                    result = self.drain(run.start())
+                launch.assert_called_once_with(run.config, run.cwd, overrides)
                 self.assertEqual((result["status"], result["error"]), ("failed", "runtime_isolation_unverified"))
                 self.assertIsNone(result["thread_id"])
+                self.assertEqual([r["method"] for r in self.requests()[offset:]],
+                                 ["initialize", "initialized", "config/read"])
         self.assertFalse(any(r.get("method") == "thread/start" for r in self.requests()))
+
+    def test_stalled_initialize_times_out_before_isolation_or_turn(self):
+        run = self.start("stall_initialize")
+        result = self.drain(run)
+        self.assertEqual((result["status"], result["error"]), ("failed", "startup_timeout"))
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual([r["method"] for r in self.requests()], ["initialize"])
 
     def test_enabled_mcp_requires_verified_restart_before_thread_start(self):
         result = self.drain(self.start(options={"config": {
@@ -649,6 +680,176 @@ class CodexProtocolTests(FakeCodexCase):
         self.assertEqual(environment["HOME"], os.environ.get("HOME"))
         self.assertEqual(environment["PATH"], os.environ.get("PATH"))
 
+    def test_credential_flag_values_are_declined_before_public_approval(self):
+        for key in ("token", "api-key", "api_key", "password", "secret"):
+            for separator in (" ", "=", ":"):
+                for value in ("SYNTHETIC-FLAG-VALUE", "\"SYNTHETIC-FLAG-VALUE with spaces\"", "'SYNTHETIC-FLAG-VALUE with spaces'"):
+                    with self.subTest(key=key, separator=separator, quoted=value[0]):
+                        run = self.start("approval", options={"approval_params": {
+                            "command": "tool --" + key + separator + value}})
+                        self.assertEqual(self.drain(run)["error"], "unsafe_action_summary")
+                        self.assertFalse(any(e["kind"] == "approval_required" for e in self.events))
+                        self.assertNotIn("SYNTHETIC-FLAG-VALUE", json.dumps(self.events))
+
+    def test_plain_and_unterminated_credential_values_are_redacted(self):
+        for value in ["password SYNTHETIC-CREDENTIAL", "token SYNTHETIC-CREDENTIAL",
+                      "--token \"SYNTHETIC-CREDENTIAL with spaces", "--secret 'SYNTHETIC-CREDENTIAL",
+                      '"api_key": "SYNTHETIC-CREDENTIAL"']:
+            with self.subTest(form=value.split()[0]):
+                self.assertNotEqual(_safe_summary(value), value)
+                self.assertNotIn("SYNTHETIC-CREDENTIAL", _safe_summary(value))
+
+    def test_old_prefixed_credentials_and_quoted_flags_still_decline_before_approval(self):
+        forms = ["access_token=SYNTHETIC_MARKER", "client_secret=SYNTHETIC_MARKER",
+                 "MY_API_KEY=SYNTHETIC_MARKER", "'--token' SYNTHETIC_MARKER",
+                 '"--password" SYNTHETIC_MARKER', 'access_token="SYNTHETIC_MARKER with spaces"',
+                 "'client_secret': 'SYNTHETIC_MARKER'", '"MY_API_KEY"="SYNTHETIC_MARKER"']
+        for form in forms:
+            with self.subTest(form=form):
+                self.assertNotIn("SYNTHETIC_MARKER", _safe_summary(form))
+                run = self.start("approval", options={"approval_params": {"command": "tool " + form}})
+                self.assertEqual(self.drain(run)["error"], "unsafe_action_summary")
+                self.assertFalse(any(e["kind"] == "approval_required" for e in self.events))
+                self.assertNotIn("SYNTHETIC_MARKER", json.dumps(self.events))
+
+    def _assert_new_credentials_declined(self, forms):
+        for form in forms:
+            with self.subTest(form=form):
+                self.assertEqual(_safe_summary(form), "[redacted]")
+                run = self.start("approval", options={"approval_params": {"command": "tool " + form}})
+                self.assertEqual(self.drain(run)["error"], "unsafe_action_summary")
+                self.assertFalse(any(e["kind"] == "approval_required" for e in self.events))
+                self.assertNotIn("abc123", json.dumps(self.events))
+                self.assertNotIn("SYNTHETIC_NEW_CREDENTIAL", json.dumps(self.events))
+
+    def test_quote_adjacent_credential_values_decline_before_approval(self):
+        self._assert_new_credentials_declined([
+            'token"abc123"', 'token"SYNTHETIC_NEW_CREDENTIAL"',
+            "token'SYNTHETIC_NEW_CREDENTIAL'", '--token"SYNTHETIC_NEW_CREDENTIAL"',
+            'password"SYNTHETIC_NEW_CREDENTIAL"', 'api_key"SYNTHETIC_NEW_CREDENTIAL"',
+            'access_token"SYNTHETIC_NEW_CREDENTIAL"', 'ToKeN"SYNTHETIC_NEW_CREDENTIAL',
+        ])
+
+    def test_quoted_bearer_values_decline_before_approval(self):
+        self._assert_new_credentials_declined([
+            'bearer "abc123"', "bearer 'SYNTHETIC_NEW_CREDENTIAL'",
+            'BeArEr\t"SYNTHETIC_NEW_CREDENTIAL"', 'Bearer"SYNTHETIC_NEW_CREDENTIAL"',
+            'bearer "SYNTHETIC_NEW_CREDENTIAL with spaces"', "bearer 'SYNTHETIC_NEW_CREDENTIAL",
+        ])
+
+    def test_bearer_assignments_decline_before_approval(self):
+        self._assert_new_credentials_declined([
+            "--bearer=SYNTHETIC_NEW_CREDENTIAL", "Bearer:SYNTHETIC_NEW_CREDENTIAL",
+            '--oauth2-bearer="SYNTHETIC_NEW_CREDENTIAL"', "BEARER: 'SYNTHETIC_NEW_CREDENTIAL'",
+        ])
+        self.assertEqual(_safe_summary("tool bearer-list"), "tool bearer-list")
+
+    def test_mixed_case_url_alone_declines_before_approval(self):
+        for scheme in ("HTTP", "HtTpS"):
+            with self.subTest(scheme=scheme):
+                command = "tool " + scheme + "://example.invalid/SYNTHETIC_PATH"
+                self.assertEqual(_safe_summary(command), "[url]")
+                run = self.start("approval", options={"approval_params": {"command": command}})
+                self.assertEqual(self.drain(run)["error"], "unsafe_action_summary")
+                self.assertFalse(any(e["kind"] == "approval_required" for e in self.events))
+                self.assertNotIn("SYNTHETIC_PATH", json.dumps(self.events))
+
+    def test_spaced_api_key_values_decline_before_approval(self):
+        self._assert_new_credentials_declined([
+            'api key = abc123', 'API KEY = SYNTHETIC_NEW_CREDENTIAL',
+            'api\tkey SYNTHETIC_NEW_CREDENTIAL', '"api key"="SYNTHETIC_NEW_CREDENTIAL"',
+            "'api' 'key' : 'SYNTHETIC_NEW_CREDENTIAL'", 'my_api key = SYNTHETIC_NEW_CREDENTIAL',
+            '--api key"SYNTHETIC_NEW_CREDENTIAL"',
+        ])
+        self.assertEqual(_safe_summary("tool api docs"), "tool api docs")
+
+    def test_review_phrases_must_match_the_entire_literal_command(self):
+        for phrase in REVIEW_PHRASES:
+            self.assertEqual(_safe_summary(phrase), phrase)
+            for form in (
+                phrase.upper(), phrase + " ", "echo " + phrase, '"' + phrase + '"',
+                phrase + " SYNTHETIC_VALUE", phrase + "=SYNTHETIC_VALUE",
+                phrase + '"SYNTHETIC_VALUE"', phrase + "\nSYNTHETIC_VALUE",
+                phrase + "\x00SYNTHETIC_VALUE", phrase + " Bearer SYNTHETIC_VALUE",
+                phrase + " 'api' 'key' : SYNTHETIC_VALUE",
+                phrase + " https://example.invalid/SYNTHETIC_VALUE",
+                phrase + " (cwd: /SYNTHETIC_VALUE)", "command: " + phrase + " (cwd: /tmp)",
+            ):
+                with self.subTest(form=form):
+                    self.assertEqual(_safe_summary(form), "[redacted]")
+        for form in ("api key rotation", "run token rotation-now", "api  key rotation scheduled",
+                     "the api key is unknown", "password reset", "password reset email sent!"):
+            self.assertEqual(_safe_summary(form), "[redacted]")
+
+    def test_review_phrases_cannot_hide_extra_fields_or_wrapper_injection(self):
+        phrase = "run token rotation"
+        for fields in (
+            {"command": phrase + ' "SYNTHETIC_VALUE"'},
+            {"command": phrase + " (cwd: /tmp) Bearer SYNTHETIC_VALUE"},
+            {"command": phrase + "\napi key = SYNTHETIC_VALUE"},
+            {"command": phrase + " https://example.invalid/SYNTHETIC_VALUE"},
+            {"command": phrase + " " * 1300 + "SYNTHETIC_VALUE"},
+            {"command": phrase, "cwd": str(self.workspace.resolve()) + "/SYNTHETIC_VALUE"},
+            {"command": phrase, "environmentId": "SYNTHETIC_VALUE"},
+        ):
+            with self.subTest(fields=fields):
+                run = self.start("approval", options={"approval_params": fields})
+                self.assertEqual(self.drain(run)["error"], "unsafe_action_summary")
+                self.assertFalse(any(e["kind"] == "approval_required" for e in self.events))
+                self.assertNotIn("SYNTHETIC_VALUE", json.dumps(self.events))
+
+    def test_review_phrase_still_checks_the_actual_workspace_for_credentials(self):
+        cwd = self.workspace / "token=SYNTHETIC_VALUE"
+        cwd.mkdir()
+        run = self.start("approval", cwd=cwd, options={"approval_params": {"command": "run token rotation"}})
+        self.assertEqual(self.drain(run)["error"], "unsafe_action_summary")
+        self.assertFalse(any(e["kind"] == "approval_required" for e in self.events))
+
+    def test_new_credential_full_scan_stays_within_existing_bounds(self):
+        size = 2 * 1024 * 1024 - 8192
+        suffixes = ['token"SYNTHETIC_NEW_CREDENTIAL"', 'bearer "SYNTHETIC_NEW_CREDENTIAL"',
+                    'api key = SYNTHETIC_NEW_CREDENTIAL']
+        values = [("x" * (size - len(suffix) - 1) + " " + suffix, "[redacted]")
+                  for suffix in suffixes]
+        suffix = 'key = SYNTHETIC_NEW_CREDENTIAL'
+        values += [("api" + " " * (size - len(suffix) - 3) + suffix, "[redacted]"),
+                   ("api" * (size // 3) + "!", None)]
+        self.new_summary_cpu_timings = []
+        for value, expected in values:
+            started = time.monotonic()
+            summary = _safe_summary(value)
+            elapsed = time.monotonic() - started
+            self.new_summary_cpu_timings.append({"chars": len(value), "seconds": elapsed})
+            self.assertLess(elapsed, 1.0)
+            self.assertLessEqual(len(summary), 1200)
+            self.assertNotIn("SYNTHETIC_NEW_CREDENTIAL", summary)
+            if expected is not None:
+                self.assertEqual(summary, expected)
+        for size in (1199, 1200, 1201):
+            value = "x" * size
+            self.assertEqual(_safe_summary(value), value[:1200])
+
+    def test_full_summary_scan_is_bounded_for_near_frame_words_quotes_and_whitespace(self):
+        size = 2 * 1024 * 1024 - 8192  # Reserve wire framing in this synthetic fixture.
+        values = ["token" * 6000 + "!", "token" * (size // 5) + "!",
+                  "toke" * (size // 4) + "!", "--api_key" * (size // 9) + "!",
+                  'token"' * (size // 7), "token" + " " * (size - 5),
+                  "x" * (size - 80) + ' "MY_API_KEY"="SYNTHETIC_LATE_SECRET"',
+                  "x" * (size - 80) + " client_secret SYNTHETIC_LATE_SECRET",
+                  "x" * (size - 80) + " https://example.invalid/private"]
+        self.summary_cpu_timings = []
+        for value in values:
+            started = time.monotonic()
+            summary = _safe_summary(value)
+            elapsed = time.monotonic() - started
+            self.summary_cpu_timings.append({"chars": len(value), "seconds": elapsed})
+            self.assertLess(elapsed, 1.0)
+            self.assertNotEqual(summary, value)
+            self.assertNotIn("SYNTHETIC_LATE_SECRET", summary)
+            self.assertNotIn("example.invalid", summary)
+            self.assertLessEqual(len(summary), 1200)
+
+
 
 class CodexPublicContractTests(FakeCodexCase):
     def test_start_bounds_blocked_large_input_by_shared_startup_budget(self):
@@ -715,12 +916,6 @@ class CodexPublicContractTests(FakeCodexCase):
         approvals = [event for event in events if event["type"] == "approval_requested"]
         self.assertEqual(len(approvals), 1, "only one approval may reach the public dispatcher")
         return backend, approvals[0], {key: dict(value) for key, value in backend.run.approvals.items()}
-
-    def wait_parallel_followup(self):
-        deadline = time.monotonic() + 2
-        while not (self.root / "parallel-followup-ready").exists() and time.monotonic() < deadline:
-            time.sleep(0.005)
-        self.assertTrue((self.root / "parallel-followup-ready").exists())
 
     def assert_approvals_cleared(self, backend):
         self.assertEqual(backend.run.approvals, {})
@@ -806,6 +1001,30 @@ class CodexPublicContractTests(FakeCodexCase):
                     backend.start(self.request(**change))
         self.assertEqual(self.requests(), [])
 
+    def test_review_phrases_show_full_command_and_bind_original_request_once(self):
+        cwd = str(self.workspace.resolve())
+        for command in REVIEW_PHRASES:
+            with self.subTest(command=command):
+                backend = self.backend("approval", options={"approval_params": {"command": command}})
+                backend.start(self.request())
+                events = self.public_events(backend, {"approval_requested"})
+                (approval,) = [e for e in events if e["type"] == "approval_requested"]
+                self.assertEqual(approval["action_summary"], "command: %s (cwd: %s)" % (command, cwd))
+                frame = {"id": "approval-a", "method": "item/commandExecution/requestApproval",
+                         "params": {"threadId": "synthetic-thread-a", "turnId": "synthetic-turn-a",
+                                    "itemId": "tool-a", "cwd": cwd, "command": command,
+                                    "reason": "synthetic edit"}}
+                action = json.dumps({"request": frame, "changes": None}, sort_keys=True, separators=(",", ":"))
+                expected = hashlib.sha256(action.encode()).hexdigest()
+                self.assertEqual(approval["action_digest"], expected)
+                with self.assertRaises(ValueError):
+                    backend.respond_approval(approval["approval_id"], "allow", "0" * 64)
+                backend.respond_approval(approval["approval_id"], "deny", expected)
+                with self.assertRaises(ValueError):
+                    backend.respond_approval(approval["approval_id"], "allow", expected)
+                final, _ = self.finish(backend)
+                self.assertEqual(final["text"], "Decision: decline")
+
     def test_public_allow_deny_digest_binding_and_duplicate_rejection(self):
         for decision, wire in (("allow", "accept"), ("deny", "decline")):
             with self.subTest(decision=decision):
@@ -887,10 +1106,33 @@ class CodexPublicContractTests(FakeCodexCase):
                                ("parallel_terminal_approval", "unknown"),
                                ("parallel_resolved_approval", "cancelled")):
             with self.subTest(mode=mode):
-                (self.root / "parallel-followup-ready").unlink(missing_ok=True)
                 backend, first, _ = self.pending_pair(mode)
-                backend.respond_approval(first["approval_id"], "allow", first["action_digest"])
-                self.wait_parallel_followup()
+                transport = backend.run.transport
+                enqueue = transport._enqueue
+                entered, release, queued = threading.Event(), threading.Event(), threading.Event()
+                method = {"parallel_error_approval": "error", "parallel_terminal_approval": "turn/completed",
+                          "parallel_resolved_approval": "serverRequest/resolved"}[mode]
+
+                def delayed_enqueue(frame):
+                    if isinstance(frame, dict) and frame.get("method") == method:
+                        entered.set()
+                        if not release.wait(3):
+                            return
+                        enqueue(frame)
+                        queued.set()
+                    else:
+                        enqueue(frame)
+
+                with patch.object(transport, "_enqueue", side_effect=delayed_enqueue):
+                    backend.respond_approval(first["approval_id"], "allow", first["action_digest"])
+                    try:
+                        self.assertTrue(entered.wait(2), "reader did not receive the follow-up")
+                        self.assertFalse(queued.is_set())
+                        self.assertFalse(any(e["type"] == "approval_requested" for e in backend.poll()))
+                        self.assertEqual(len(backend._approval_queue), 1)
+                    finally:
+                        release.set()
+                    self.assertTrue(queued.wait(2), "reader did not enqueue the follow-up")
                 with patch.object(backend.run.transport, "send", wraps=backend.run.transport.send) as send:
                     final, events = self.finish(backend)
                 self.assertEqual(final["type"], expected)
@@ -902,6 +1144,107 @@ class CodexPublicContractTests(FakeCodexCase):
                                 if call.args[0].get("result", {}).get("decision") == "cancel"]
                     self.assertEqual(rejected, ["17"])
                 self.assert_approvals_cleared(backend)
+
+    @staticmethod
+    def followup(backend, method, **fields):
+        params = {"threadId": backend.run.thread_id, "turnId": backend.run.turn_id}
+        return {"method": method, "params": dict(params, **fields)}
+
+    def test_queued_approval_waits_for_input_beyond_one_poll_batch(self):
+        backend, first, _ = self.pending_pair()
+        backend.respond_approval(first["approval_id"], "deny", first["action_digest"])
+        enqueue = backend.run.transport._enqueue
+        for _ in range(40):
+            enqueue(self.followup(backend, "item/agentMessage/delta"))
+        enqueue(self.followup(backend, "error", willRetry=False))
+        batch = backend.poll()
+        self.assertTrue(batch)
+        self.assertTrue(all(e["type"] == "progress" for e in batch))
+        self.assertEqual(len(backend._approval_queue), 1)
+        final, events = self.finish(backend)
+        self.assertEqual(final["error_code"], "codex_backend_error")
+        self.assertFalse(any(e["type"] == "approval_requested" for e in events))
+        self.assert_approvals_cleared(backend)
+
+    def test_already_exposed_approval_cannot_accept_buffered_failure_before_poll(self):
+        for method, fields, expected in (
+            ("error", {"willRetry": False}, "failed"),
+            ("turn/completed", {"turn": {"id": "synthetic-turn-a", "status": "failed"}}, "failed"),
+            ("serverRequest/resolved", {"requestId": "17"}, "cancelled"),
+        ):
+            with self.subTest(method=method):
+                backend, first, _ = self.pending_pair()
+                backend.respond_approval(first["approval_id"], "deny", first["action_digest"])
+                second = next(e for e in self.public_events(backend, {"approval_requested"})
+                              if e["type"] == "approval_requested")
+                transport = backend.run.transport
+                transport._enqueue(self.followup(backend, method, **fields))
+                with patch.object(transport, "send", wraps=transport.send) as send:
+                    with self.assertRaises(ValueError):
+                        backend.respond_approval(second["approval_id"], "allow", second["action_digest"])
+                    final, events = self.finish(backend)
+                self.assertEqual(final["type"], expected)
+                self.assertFalse(any(e["type"] == "approval_requested" for e in events))
+                self.assertFalse(any(c.args[0].get("result", {}).get("decision") == "accept"
+                                     for c in send.call_args_list))
+                self.assert_approvals_cleared(backend)
+
+    def test_resolved_queued_sibling_stops_the_exposed_approval_before_poll(self):
+        backend, first, _ = self.pending_pair()
+        transport = backend.run.transport
+        transport._enqueue(self.followup(backend, "serverRequest/resolved", requestId="17"))
+        with patch.object(transport, "send", wraps=transport.send) as send:
+            with self.assertRaises(ValueError):
+                backend.respond_approval(first["approval_id"], "allow", first["action_digest"])
+            final, events = self.finish(backend)
+        self.assertEqual(final["type"], "cancelled")
+        self.assertFalse(any(e["type"] == "approval_requested" for e in events))
+        self.assertEqual([c.args[0]["result"]["decision"] for c in send.call_args_list
+                          if "result" in c.args[0]], ["cancel"])
+        self.assert_approvals_cleared(backend)
+
+    def test_approval_rechecks_reader_and_expiry_after_write_readiness(self):
+        for cause in ("error", "expiry"):
+            with self.subTest(cause=cause):
+                backend, first, original = self.pending_pair()
+                transport = backend.run.transport
+                ready = select.select
+                injected = []
+
+                def before_write(*args):
+                    result = ready(*args)
+                    if not injected:
+                        injected.append(cause)
+                        if cause == "error":
+                            transport._enqueue(self.followup(backend, "error", willRetry=False))
+                        else:
+                            # Cross the deadline without freezing cleanup's clock.
+                            offset = original[17]["deadline"] - time.monotonic()
+                            clock.monotonic.side_effect = lambda: time.monotonic() + offset
+                    return result
+
+                with patch("wechat_bridge.backends._codex_protocol.time", wraps=time) as clock, \
+                        patch.object(select, "select", side_effect=before_write), \
+                        patch.object(os, "write", wraps=os.write) as write:
+                    with self.assertRaises(ValueError):
+                        backend.respond_approval(first["approval_id"], "allow", first["action_digest"])
+                self.assertEqual(injected, [cause])
+                self.assertFalse(any(b'"accept"' in call.args[1] for call in write.call_args_list))
+                self.assertEqual(self.finish(backend)[0]["type"], "unknown")
+                self.assert_approvals_cleared(backend)
+
+    def test_progress_and_retryable_error_preserve_decision_and_events(self):
+        backend, first, _ = self.pending_pair()
+        backend.run._backlog.append(self.followup(backend, "item/agentMessage/delta"))
+        backend.run.transport._enqueue(self.followup(backend, "error", willRetry=True))
+        backend.respond_approval(first["approval_id"], "allow", first["action_digest"])
+        events = self.public_events(backend, {"approval_requested"})
+        self.assertEqual([e["text"] for e in events if e["type"] == "progress"],
+                         ["item/agentMessage/delta", "error"])
+        second = next(e for e in events if e["type"] == "approval_requested")
+        backend.respond_approval(second["approval_id"], "deny", second["action_digest"])
+        self.assertEqual(self.finish(backend)[0]["text"], "Decisions: accept,decline")
+        self.assert_approvals_cleared(backend)
 
     def test_queued_approval_keeps_original_expiry_and_cannot_be_promoted_late(self):
         backend, first, original = self.pending_pair(approval_timeout=0.15)
@@ -1041,6 +1384,32 @@ class CodexPublicContractTests(FakeCodexCase):
                 self.assertEqual(terminal["type"], expected)
                 self.assertNotIn("text", terminal)
                 self.assertIn(terminal["side_effect_state"], ("none", "possible", "confirmed", "unknown"))
+
+    def test_adversarial_summary_keeps_actual_poll_below_existing_one_second_limit(self):
+        budget = 2 * 1024 * 1024 - 8192
+        commands = ["token" * 6000 + "!", "token" * (budget // 5) + "!",
+                    'token"' * (budget // 7)]
+        self.summary_poll_timings = []
+        for command in commands:
+            self.assertLess(len(json.dumps({"command": command}).encode()), 2 * 1024 * 1024 - 1000)
+            backend = self.backend("approval", options={"approval_params": {"command": command}})
+            backend.start(self.request(deadline_at=time.time() + 10))
+            end, events, maximum = time.monotonic() + 5, [], 0.0
+            while time.monotonic() < end:
+                started = time.monotonic()
+                events.extend(backend.poll())
+                maximum = max(maximum, time.monotonic() - started)
+                self.assertLess(maximum, 1.0)
+                if any(e["type"] in ("failed", "unknown", "final") for e in events):
+                    break
+                time.sleep(0.005)
+            self.summary_poll_timings.append({"chars": len(command), "max_poll_seconds": maximum})
+            self.assertTrue(any(e["type"] in ("failed", "unknown") and
+                e["error_code"] == "codex_unsafe_action_summary" for e in events))
+            self.assertFalse(any(e["type"] in ("approval_requested", "final") for e in events))
+            self.assertTrue(backend.run.result["stop_confirmed"])
+            self.assertIsNotNone(backend.run.transport.process.poll())
+
 
 
 if __name__ == "__main__":

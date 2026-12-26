@@ -9,13 +9,13 @@ import re
 import sqlite3
 import urllib.parse
 
-from .contract import BackendError
+from .contract import BackendError, normalize_attachment_roots
 
 
 _ROOT_KEYS = frozenset(("schema_version", "account_scope", "default_backend",
                         "legacy_state_dir", "job_timeout_seconds",
                         "approval_timeout_seconds", "backends"))
-_PROVIDERS = frozenset(("codex", "claude_code"))
+_PROVIDERS = frozenset(("codex", "claude_code", "pepe"))
 _BACKENDS = _PROVIDERS | frozenset(("muse",))
 _DRIVER_METHODS = ("start", "poll", "respond_approval", "cancel", "close")
 
@@ -47,6 +47,9 @@ def _selected(backend_id, selected, check_runtime):
         if selected:
             raise BackendError("muse configuration must be {}; use legacy_state_dir")
         return result
+    if backend_id == "pepe":
+        from ..pepe_core import validate_pepe_config
+        return validate_pepe_config(result)
     if not _nonempty(result.get("instance_id")):
         raise BackendError("backend instance_id is required and must be bounded")
     command = result.get("command")
@@ -78,6 +81,11 @@ def _selected(backend_id, selected, check_runtime):
         raise BackendError("execution_policy.approval must be explicit")
     if backend_id == "codex":
         policy.setdefault("sandbox", "workspace-write")
+        roots = result.get("attachment_roots", [result["cwd"]])
+        try:
+            normalize_attachment_roots(roots, resolve_paths=check_runtime)
+        except BackendError as error:
+            raise BackendError("codex attachment_roots invalid (%s)" % error) from None
     if "sandbox" in policy and policy["sandbox"] not in ("workspace-write", "read-only"):
         raise BackendError("execution_policy.sandbox must be workspace-write or read-only")
     result["execution_policy"] = policy
@@ -95,12 +103,14 @@ def validate_config(config, check_runtime=True):
     backends = config.get("backends")
     if (not isinstance(backends, dict) or not backends
             or any(not isinstance(key, str) or key not in _BACKENDS for key in backends)):
-        raise BackendError("backends must enable codex, claude_code and/or muse")
+        raise BackendError("backends must enable codex, claude_code, pepe and/or muse")
     default = config.get("default_backend")
     if not isinstance(default, str) or default not in backends:
         raise BackendError("default_backend must name an enabled backend")
     result = copy.deepcopy(config)
     result["job_timeout_seconds"] = _integer(config, "job_timeout_seconds", 1800, 86400)
+    if "pepe" in backends and result["job_timeout_seconds"] < 66:
+        raise BackendError("pepe job_timeout_seconds must allow at least 66 seconds for the remote TTL and rounding")
     result["approval_timeout_seconds"] = _integer(config, "approval_timeout_seconds", 300, 300)
     legacy = config.get("legacy_state_dir")
     if "muse" in backends and legacy is None:
@@ -127,6 +137,8 @@ def _invalid_json_constant(value):
 
 
 def _require_no_managed_state(store):
+    if os.path.lexists(os.path.join(os.path.dirname(store.state_dir), ".wbridge-setup.json")):
+        raise BackendError("setup incomplete or configuration missing; run doctor before starting")
     if os.path.lexists(os.path.join(store.state_dir, "backend_jobs.sqlite3")):
         raise BackendError("managed database exists without backends.json; restore its original config, do not replay through legacy")
     inbox = os.path.join(getattr(store, "base", os.path.dirname(store.state_dir)), "backend_inbox")
@@ -155,7 +167,7 @@ def load_config(store):
 
 def _factory(backend_id):
     if not isinstance(backend_id, str) or backend_id not in _PROVIDERS:
-        raise BackendError("only codex and claude_code have a v1 backend factory")
+        raise BackendError("only codex, claude_code and pepe have a v1 backend factory")
     try:
         module = importlib.import_module(".%s" % backend_id, package=__package__)
     except Exception:
@@ -231,6 +243,13 @@ def preflight(store, config, session):
         providers.append({"backend_id": backend_id,
                           "adapter": "legacy_hook" if backend_id == "muse" else "available",
                           "provider_auth": "not_checked"})
+        if backend_id == "pepe":
+            native = config["backends"][backend_id]["execution_policy"]["mode"] == "native_delegate"
+            providers[-1].update(transport="http", session="unsupported",
+                                 approval="platform_native_not_checked" if native else "unsupported",
+                                 wechat_tool_approval="unsupported", policy_enforcement="not_checked",
+                                 dispatch="native_delegation_configured" if native else
+                                          "blocked_execution_policy_unverified")
     return {"ok": True, "mode": "backend_v1", "schema_version": 1,
             "default_backend": config["default_backend"], "backends": providers,
             "wechat_identity": "present", "wechat_token_validity": "not_checked",

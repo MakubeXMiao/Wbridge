@@ -249,10 +249,20 @@ class DispatcherTests(unittest.TestCase):
         self.assertFalse(list(Path(self.inbox if hasattr(self, 'inbox') else self.dispatcher.inbox).glob("*.json")))
 
     def test_raw_managed_inbox_wrong_owner_is_rejected(self):
-        atomic_write_json(os.path.join(self.dispatcher.inbox, "bad.json"), {"message_id": "bad", "from_user_id": "other", "text": "bad"})
-        with self.assertRaises(ValueError):
-            self.tick()
+        path = Path(self.dispatcher.inbox) / "bad.json"
+        atomic_write_json(str(path), {"message_id": "bad", "from_user_id": "other", "text": "bad"})
+        original = path.read_bytes()
+        self.tick()
         self.assertEqual(self.rows("jobs"), [])
+        self.assertEqual(self.rows("inputs"), [])
+        self.assertFalse(path.exists())
+        isolated = list(Path(self.store.quarantine_dir).glob("managed-*.json"))
+        self.assertEqual(len(isolated), 1)
+        self.assertEqual(isolated[0].read_bytes(), original)
+        self.assertTrue(Path(self.store.quarantine_status_path).is_file())
+        self.receive("good", "valid owner input")
+        self.tick()
+        self.assertEqual(self.job()["sender_key"], "owner")
 
     def test_managed_records_invisible_to_legacy_worker(self):
         self.receive("1", "work")

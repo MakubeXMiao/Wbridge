@@ -9,6 +9,52 @@ import unicodedata
 
 
 DOWNLOAD_CAUTION = "文件名或声明类型提示可执行、安装包或宏内容，请谨慎打开；本桥未作病毒检测。"
+IMAGE_LABELS = (
+    ("readable", "可读校验通过"),
+    ("invalid", "校验未通过，原因未明"),
+    ("resource_limited", "校验受资源限制"),
+    ("unavailable", "校验未完成"),
+    ("marked", "可辨图片格式标记，校验未完成"),
+    ("unrecognized", "未识别出图片格式，校验未完成"),
+)
+
+
+def _image_state(item, *, legacy=False):
+    if item.get("kind") != "image" or item.get("status") != "ready":
+        return None
+    state = item.get("preview_state")
+    decoded = item.get("decryption_state")
+    if state in ("invalid", "resource_limited"):
+        return state
+    if state == "readable" and decoded in ("content_verified", "plaintext_verified"):
+        return "readable"
+    # Only the original-byte detector's explicit null means no recognized
+    # image signature. Missing keys and unfamiliar detector values say less.
+    if not legacy and state == "unavailable" and decoded == "protocol_decoded" and "detected_type" in item:
+        detected = item["detected_type"]
+        if detected is None:
+            return "unrecognized"
+        if detected in ("HEIC", "AVIF", "JPEG", "PNG", "GIF", "WEBP"):
+            return "marked"
+    return "unavailable"
+
+
+def image_preview_label(item):
+    """Render one query/get metadata entry locally, without changing its fields."""
+    return dict(IMAGE_LABELS).get(_image_state(item), "")
+
+
+def _image_notice(states):
+    labels = [label for state, label in IMAGE_LABELS if state in states]
+    return ("图片类来件已存字节：" + "；".join(labels) + "；来源完整性未核实。") if labels else ""
+
+
+def _append_notices(caption, notices):
+    result = caption
+    for notice in notices:
+        if notice and notice not in result:
+            result += ("" if not result or result.endswith("\n") else "\n") + notice
+    return result
 
 # Finite, local signals. Keep ordinary PDF/images and non-macro Office names
 # out of this list; their contents are still outside this metadata check.
@@ -93,3 +139,40 @@ def append_download_caution(caption, items):
         return caption
     separator = "" if not caption or caption.endswith("\n") else "\n"
     return caption + separator + DOWNLOAD_CAUTION
+
+
+def append_attachment_cautions(caption, items, *, prior_notice=False, legacy_labels=False):
+    """Use existing owned metadata, without inspecting or authenticating bytes.
+
+    This is a group-level fixed notice, not a new machine assessment. The
+    existing executable/macro notice is preserved. Combined suffixes fit the
+    existing 128-character allowance and are charged by the original splitter.
+    Legacy intents intentionally continue using append_download_caution.
+    """
+    result = append_download_caution(caption, items)
+    states = {_image_state(item, legacy=legacy_labels) for item in items}
+    states.discard(None)
+    # A text unit would consume the last available send before the image.
+    # Keep the previous rendering only for an already frozen notice.
+    if not prior_notice and not result and len(items) == 1 and states == {"readable"}:
+        return ""
+    return _append_notices(result, [_image_notice(states)])
+
+
+def frozen_caution(caption, suffix):
+    """Validate private frozen text as a finite canonical combination.
+
+    The public reply input cannot supply this field. Validation never turns
+    text into content evidence; it only keeps replay bound to the original
+    immutable, budgeted group instead of recomputing changed metadata.
+    """
+    if type(caption) is not str or type(suffix) is not str or len(suffix) > 128:
+        raise ValueError("invalid_attachment_metadata")
+    for mask in range(1 << len(IMAGE_LABELS)):
+        states = {state for index, (state, _) in enumerate(IMAGE_LABELS) if mask & (1 << index)}
+        image = _image_notice(states)
+        for download in ("", DOWNLOAD_CAUTION):
+            candidate = _append_notices(caption, (download, image))[len(caption):]
+            if candidate == suffix:
+                return suffix
+    raise ValueError("invalid_attachment_metadata")

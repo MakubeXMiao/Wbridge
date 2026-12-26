@@ -57,13 +57,79 @@ def _identifier(value):
     return isinstance(value, str) and 0 < len(value) <= 256 and not any(ord(c) < 32 for c in value)
 
 
+_CREDENTIAL_WORD = re.compile(r"(?:token|password|secret|api[_-]?key|api|bearer)[\w-]*", re.I)
+_CREDENTIAL_KEY = re.compile(r"token|password|secret|api[_-]?key", re.I)
+_SPACED_API_KEY_WORD = re.compile(r"key[\w-]*", re.I)
+_SUMMARY_URL = re.compile(r"https?://[^\s'\"]+", re.I)
+_SUMMARY_LIMIT = 1200
+# Whole, literal command fields only. Never normalize, split or match a prefix.
+_FIXED_SUMMARIES = frozenset({
+    "api key rotation scheduled",
+    "run token rotation",
+    "the api key is documented",
+    "password reset email sent",
+})
+
+
 def _safe_summary(value):
-    """Approval display only, not a log. Full action is bound by SHA256."""
+    """Scan the full action linearly; unsafe actions get no partial display.
+
+    A fixed marker consumes each matching word once, with no following regex
+    delimiter to backtrack against. Delimiters are checked outside the regex.
+    The caller rejects any changed summary before exposing an approval, and
+    still binds the full original action with SHA256.
+    """
     text = str(value or "")
-    text = re.sub(r"(?i)(bearer\s+)[^\s'\"]+", r"\1[redacted]", text)
-    text = re.sub(r"(?i)((?:token|password|secret|api[_-]?key)\s*[=:]\s*)[^\s'\"]+", r"\1[redacted]", text)
-    text = re.sub(r"https?://[^\s'\"]+", "[url]", text)
-    return "".join(c if ord(c) >= 32 else " " for c in text)[:1200]
+    if text in _FIXED_SUMMARIES:
+        return text
+    length = len(text)
+    for match in _CREDENTIAL_WORD.finditer(text):
+        word = match.group()
+        position = match.end()
+        credential_key = _CREDENTIAL_KEY.search(word) is not None
+        if not credential_key and word.lower().endswith("api"):
+            # A separate key word is still a credential label. Look ahead over
+            # one delimiter run; no overlapping regex search/backtracking.
+            next_word = position
+            if next_word < length and text[next_word] in "\"'":
+                next_word += 1
+            start = next_word
+            while next_word < length and text[next_word].isspace():
+                next_word += 1
+            if next_word > start:
+                if next_word < length and text[next_word] in "\"'":
+                    next_word += 1
+                key = _SPACED_API_KEY_WORD.match(text, next_word)
+                if key is not None:
+                    credential_key, position = True, key.end()
+        if credential_key:
+            quoted = position < length and text[position] in "\"'"
+            if quoted:
+                position += 1
+            start = position
+            while position < length and text[position].isspace():
+                position += 1
+            separated = quoted or position > start
+            if position < length and text[position] in "=:":
+                separated = True
+                position += 1
+                while position < length and text[position].isspace():
+                    position += 1
+            if separated and position < length:
+                # Includes quoted, empty-quoted and unterminated values. No
+                # value parsing is needed because the whole action is denied.
+                return "[redacted]"
+        elif word.lower().endswith("bearer") and position < length and (
+                text[position].isspace() or text[position] in "\"'=:"):
+            while position < length and text[position].isspace():
+                position += 1
+            if position < length:
+                return "[redacted]"
+    if _SUMMARY_URL.search(text):
+        return "[url]"
+    # This is the existing display bound, not a new command/frame limit.
+    # A longer original action cannot equal this display and is declined.
+    return "".join(c if ord(c) >= 32 else " " for c in text)[:_SUMMARY_LIMIT]
 
 
 def child_environment():
@@ -76,6 +142,10 @@ class StdioTransport:
     def __init__(self, config, cwd, overrides=()):
         self.config = config
         self.frames = queue.Queue(maxsize=256)
+        # Order incoming frames against the final nonblocking approval write.
+        # Never hold this lock across readline, JSON parsing or select.
+        self._input_lock = threading.Lock()
+        self._decoding = False
         self.closed = threading.Event()
         self.overflow = threading.Event()
         self.stderr_bytes = 0
@@ -96,15 +166,26 @@ class StdioTransport:
         os.set_blocking(self.process.stdin.fileno(), False)
 
     def _enqueue(self, frame):
-        try:
-            self.frames.put_nowait(frame)
-        except queue.Full:
-            self.overflow.set()
+        with self._input_lock:
+            try:
+                self.frames.put_nowait(frame)
+            except queue.Full:
+                self.overflow.set()
+            self._decoding = False
+
+    def _pending_locked(self):
+        return self._decoding or self.overflow.is_set() or not self.frames.empty()
+
+    def input_pending(self):
+        with self._input_lock:
+            return self._pending_locked()
 
     def _read_stdout(self):
         try:
             while not self.closed.is_set():
                 line = self.process.stdout.readline(self.config.max_frame_bytes + 1)
+                with self._input_lock:
+                    self._decoding = True
                 if not line:
                     self._enqueue(ProtocolError("stream_closed"))
                     return
@@ -133,7 +214,7 @@ class StdioTransport:
         except (OSError, ValueError):
             pass
 
-    def send(self, frame):
+    def send(self, frame, *, approval_deadline=None):
         try:
             data = json.dumps(frame, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
             if len(data) > self.config.max_frame_bytes:
@@ -142,12 +223,20 @@ class StdioTransport:
             deadline = time.monotonic() + self.config.startup_timeout
             if self.write_deadline is not None:
                 deadline = min(deadline, self.write_deadline)
+            if approval_deadline is not None:
+                deadline = min(deadline, approval_deadline)
             while data:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
                     raise ProtocolError("write_timeout")
                 try:
-                    sent = os.write(fd, data)
+                    if approval_deadline is None:
+                        sent = os.write(fd, data)
+                    else:
+                        with self._input_lock:
+                            if self._pending_locked() or time.monotonic() >= deadline:
+                                raise ProtocolError("approval_input_changed")
+                            sent = os.write(fd, data)
                     data = data[sent:]
                 except BlockingIOError:
                     continue
@@ -449,6 +538,12 @@ class CodexRun:
     def poll(self, timeout=0.1):
         if not self._started:
             raise ValueError("not_started")
+        self._advance(timeout)
+        events, self.events = self.events, []
+        return events
+
+    def _advance(self, timeout):
+        """Process one frame, leaving emitted events for the public poll."""
         if self.result is None:
             try:
                 self._check_deadlines()
@@ -457,11 +552,11 @@ class CodexRun:
                     if frame is not None:
                         self._handle(frame)
                     self._check_deadlines()
+                    return frame is not None
             except (ProtocolError, KeyError, TypeError, ValueError, AttributeError) as exc:
                 code = str(exc) if isinstance(exc, ProtocolError) else "invalid_event"
                 self._finish("outcome_unknown", code)
-        events, self.events = self.events, []
-        return events
+        return False
 
     def _check_deadlines(self):
         now = time.monotonic()
@@ -537,6 +632,9 @@ class CodexRun:
                 self.approvals.pop(rpc_id)
                 self._answered.add(rpc_id)
                 self._emit("approval_expired", approval_id=str(rpc_id))
+                # A decision can arrive before the next public poll. Revoke
+                # siblings immediately, matching the adapter's v1 policy.
+                self.cancel()
 
     def _accept_item(self, item):
         if not isinstance(item, dict):
@@ -592,27 +690,35 @@ class CodexRun:
         if len(self.approvals) >= 16:
             raise ProtocolError("too_many_approvals")
         deadline = min(self._deadline, time.monotonic() + self.config.approval_timeout)
-        summary = params.get("command") if self.APPROVALS[method] == "command" else params.get("reason")
         if method == "item/fileChange/requestApproval":
-            summary = json.dumps(self._file_changes[params["itemId"]], ensure_ascii=False, sort_keys=True)
+            summary = scan = json.dumps(self._file_changes[params["itemId"]], ensure_ascii=False, sort_keys=True)
         else:
-            summary = "%s: %s (cwd: %s)" % (params.get("kind", "command"), summary, params.get("cwd", ""))
-        if not summary or _safe_summary(summary) != summary or params.get("environmentId"):
+            command, cwd = params["command"], params["cwd"]
+            summary = scan = "command: %s (cwd: %s)" % (command, cwd)
+            # The kind is validated above. Only exempt an exact command in
+            # our own workspace. Never parse a provider-supplied display string.
+            if command in _FIXED_SUMMARIES and cwd == self.cwd and cwd.isprintable():
+                scan = "(cwd: %s)" % cwd
+        if (not summary or _safe_summary(scan) != scan or len(summary) > _SUMMARY_LIMIT
+                or params.get("environmentId")):
             self.transport.send({"id": rpc_id, "result": {"decision": "decline"}})
             raise ProtocolError("unsafe_action_summary")
         approval = dict(approval_id=rpc_id, scope=self.request.scope, execution_id=self.request.execution_id,
                         attempt_id=self.request.attempt_id, thread_id=self.thread_id, turn_id=self.turn_id,
                         item_id=params["itemId"], action_digest=digest, deadline=deadline,
-                        kind=self.APPROVALS[method], summary=_safe_summary(summary),
+                        kind=self.APPROVALS[method], summary=summary,
                         command_kind=params.get("kind", "command"),
                         cwd=_safe_summary(params.get("cwd")), grant_root=_safe_summary(params.get("grantRoot")))
         self.approvals[rpc_id] = approval
         self._emit("approval_required", approval=dict(approval))
 
+    def input_pending(self):
+        return bool(self._backlog) or self.transport.input_pending()
+
     def is_approval_pending(self, approval_id):
-        approval = self.approvals.get(approval_id)
-        return bool(self.result is None and not self._stop_reason and approval is not None
-                    and time.monotonic() < approval["deadline"])
+        now = time.monotonic()
+        return (self.result is None and not self._stop_reason and approval_id in self.approvals
+                and all(now < a["deadline"] for a in self.approvals.values()))
 
     def answer(self, approval_id, decision, *, scope, execution_id, attempt_id, action_digest):
         approval = self.approvals.get(approval_id)
@@ -621,10 +727,21 @@ class CodexRun:
         if (scope, execution_id, attempt_id, action_digest) != (self.request.scope, self.request.execution_id,
                 self.request.attempt_id, approval["action_digest"]):
             return False
-        if time.monotonic() >= approval["deadline"] or decision not in ("allow_once", "deny"):
+        if decision not in ("allow_once", "deny"):
+            return False
+        # Dispatcher may deliver a decision before polling. Handle buffered
+        # input first, without stealing events or waiting for future frames.
+        until = time.monotonic() + 0.2
+        for _ in range(32):
+            if (self.result is not None or self._stop_reason or time.monotonic() >= until
+                    or not self._advance(0)):
+                break
+        if not self.is_approval_pending(approval_id) or self.input_pending():
             return False
         try:
-            self.transport.send({"id": approval_id, "result": {"decision": "accept" if decision == "allow_once" else "decline"}})
+            self.transport.send(
+                {"id": approval_id, "result": {"decision": "accept" if decision == "allow_once" else "decline"}},
+                approval_deadline=min(a["deadline"] for a in self.approvals.values()))
         except ProtocolError:
             self._finish("outcome_unknown", "approval_write_failed")
             return False

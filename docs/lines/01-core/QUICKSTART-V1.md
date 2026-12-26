@@ -42,7 +42,9 @@ python3 -m wechat_bridge wait-login
 
 `schema_version` 必须是整数 1。`account_scope` 是本地实例标识，不能代替登录身份；公共调度还绑定实际 bot 和机主。`instance_id` 标识后端安装/账号/运行实例。执行中路由固定，账号、实例、会话互相隔离。已有受管状态后不要直接改身份、工作目录、命令或权限配置；需要新的独立实例或人工核对恢复计划。
 
-允许的默认后端是配置中启用的 `codex`、`claude_code` 或 `muse`。CC 采用相同字段，`execution_policy` 至少是 `{"approval":"explicit"}`；真实认证由运行它的协作者完成。权限策略不接受绕过审批/无限制沙箱，也不能通过命令参数覆盖公共权限策略。
+允许的默认后端是配置中启用的 `codex`、`claude_code`、`muse` 或 `pepe`。CC 采用与 Codex 相同的 CLI 字段，`execution_policy` 至少是 `{"approval":"explicit"}`；真实认证由运行它的协作者完成。CLI 权限策略不接受绕过审批/无限制沙箱，也不能通过命令参数覆盖公共权限策略。
+
+`pepe` 使用显式 HTTP 配置，字段及原生委派政策见 [PEPE 文字接入](../03-codex/PEPE-QUICKSTART.md)；不填写假的 `command/cwd`，不把平台原生确认当作微信逐工具审批。启用候选配置不代表真实 provider 认证或微信收发已经验收。
 
 如确实需要启用 Muse，加入 `"muse": {}`，并将 `legacy_state_dir` 设置为该 Muse Hook 的实际绝对状态目录，例如已确认的 `/absolute/hooks/state`。这是 Hook worker 状态目录，不等于桥接实例根目录。目录存在只证明本地路径可用；仍需 02 核对 Hook、真实 prompt、运行包和同一 bot 单收件服务。该配置不会自动安装/更新 Hook。
 

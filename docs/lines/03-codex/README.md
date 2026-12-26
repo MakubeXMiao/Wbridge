@@ -1,29 +1,42 @@
-# 03 · Codex 桥
+# 03 · 本机 Codex 与云端 Dot
 
-[回项目总览](../../00-overview/README.md) · [回仓库首页](../../../README.md) · [打开 Codex 分支](https://github.com/MakubeXMiao/Wbridge/tree/wechat/codex)
+[回仓库首页](../../../README.md)
 
-第二桥的产品名称是 Codex；当前已跑通的路线是 **PEPE／原版 dot2api 文字接入**。本机 Codex CLI 仍有独立适配代码，两种接法的会话、权限和实际验收分别记录。
+同一份 Wbridge 包含两种接法。首次试用选一条，按对应指南配置即可，无需另下分支。**PEPE 是一个 Dot 实例的名字**，配置里沿用 `pepe`。
 
-## 先选要看的路线
+| 你想做什么 | 选择 | 需要准备 |
+| --- | --- | --- |
+| 让指定电脑上的 Codex 在工作目录里处理任务 | [本机 Codex](LOCAL-TESTING.md)（`codex`） | 这台电脑已安装并登录 Codex CLI，运行期间保持在线 |
+| 把微信文字交给云端 Dot，用它的默认模型回答 | [云端 Dot](PEPE-QUICKSTART.md)（`pepe`） | 可用的 Dot 账号、专用 Dot2API 队列和能自动接单的 Dot |
 
-| 路线 | 使用说明 |
-| --- | --- |
-| 当前 PEPE／dot2api | 请进入 [wechat/codex 的接入步骤](https://github.com/MakubeXMiao/Wbridge/blob/wechat/codex/docs/lines/03-codex/PEPE-QUICKSTART.md)；当前 Muse 分支未升级到该代码版本 |
-| 本分支保留的本机 Codex CLI 代码 | [独立微信测试](LOCAL-TESTING.md) · [实现与限制](IMPLEMENTATION.md) · [配置示例](backends.example.json)；真实执行须另行验收 |
+两条路线都需要一台在线的机器运行微信桥。选云端 Dot 时，桥可以运行在另一台机器上。配置 Dot 不会自动把桥装到云端，也不会把本机项目和桌面聊天同步过去。
 
-## 当前 PEPE 文字版的边界
+## 首次绑定微信
 
-- 业务源 `705232a`，公开互审包为 `36807de`；2026-11-16 首轮真实微信文字收发已通，手机明确确认至少一条回复。
-- 已有 61 套公共、8 套 Muse Hook 回归和 9 项独立组合检查；这些检查不等于媒体、长期稳定或网络恢复已通过。
-- PEPE 沿用自身平台的工具权限和确认，微信桥不提供逐工具审批。
-- 每次只提交当前文字；原生任务沿用同一聊天的设置，不证明共享电脑主聊完整历史。
-- 本地取消、超时或 HTTP 资源退出不等于 PEPE 已停止；结果不明时保留原任务，不自动重投。
-- 多后端模式中，发送结果未知时的切换检查与状态展示仍有 P2，归 01 修复；开放 Muse／PEPE 单入口切换前必须处理。
+用能扫码绑定 ClawBot 的微信账号操作。若已有桥在运行，请用独立测试账号和新的空目录。**同一个机器人只运行一个收件服务。向导和手工配置二选一。**
 
-PEPE 的 [本轮 QA](https://github.com/MakubeXMiao/Wbridge/blob/wechat/codex/docs/QA-CODEX-BRIDGE-20261117.md) 和 [两桥规划](https://github.com/MakubeXMiao/Wbridge/blob/wechat/codex/docs/TWO-BRIDGES-ROADMAP.md) 位于 Codex 分支；上述结果不归属于当前旧 Muse 代码快照。
+**首次使用推荐向导。** 按[仓库首页](../../../README.md)安装并选定助理。首次运行 `setup` 只做本地预检，按原参数加 `--scan` 才会申请二维码。看到「绑定和本地配置完成」后，向导已写入 `state/backends.json`。**跳过手工步骤，直接[预检和启动](#预检和启动)**。不要再次绑定或用示例覆盖配置。
 
-## 后续工作的分工
+向导中断时，在原终端运行 `"$BRIDGE" doctor`。仅按提示续办，保留原运行目录和助理参数。已有登录记录但配置未完成时用 `--resume`，尚未绑定且提示重新扫码时用 `--resume --scan`。
 
-03 优先核实原任务查询、订阅恢复和连续追问的实际能力；公共恢复、状态与切换由 01 牵头，Muse 接线涉及 02。新功能方案确认后再实施。
+### 手工方式
 
-本次只整理入口，现有业务源码与已发送的互审包保持原样。
+仅在未使用向导时执行。下文的 `wechat-bridge` 指已安装的命令。若按首页设置了 `BRIDGE`，可用 `"$BRIDGE"` 代替。源码环境可用 `python3 -m wechat_bridge`。请在同一终端逐条执行。
+
+1. 运行 `export WECHAT_BRIDGE_DIR="/替换为新的绝对路径"`，把引号里的内容换成仓库外、仅自己可访问的空目录路径。
+2. 运行 `wechat-bridge login`。用手机扫描该目录中的 `qrcode.png` 并确认。
+3. 运行 `wechat-bridge wait-login`。等它明确成功，再按[本机 Codex](LOCAL-TESTING.md#仅手工方式)或[云端 Dot](PEPE-QUICKSTART.md#配置并试用)的手工说明创建 `state/backends.json`，无需再次登录。
+
+提前放入配置可能导致首次绑定被拒绝。不要复制其他实例的登录信息或队列，也不要分享二维码和运行目录。首次启动后，运行目录会绑定账号和配置，请勿直接覆盖配置来切换接法。
+
+## 预检和启动
+
+- **向导完成后**，沿用[首页](../../../README.md)设置的 `BRIDGE` 和 `WECHAT_BRIDGE_DIR`，运行 `"$BRIDGE" doctor`。它只读检查本地记录和配置，不验证远端登录，也不启动服务。检查通过且没有占用或待核对提示，确认机器人没有其他收件服务后，运行 `"$BRIDGE" serve`。
+- **手工配置后**，运行 `wechat-bridge backend-check`。仅当命令成功、`ok` 为 `true`、`mode` 为 `backend_v1`，且 `default_backend` 与所选路线一致时，才运行 `wechat-bridge serve`。看到 `legacy` 时先核对运行目录和配置文件。`not_checked` 表示没有验证实际登录是否有效。
+
+先用绑定账号私聊机器人，发一条不含隐私的纯文字，检查手机是否收到预期回复。试用范围限一对一文字。当前版本的真实收发、断网恢复和长期运行仍需实测。
+
+## 没收到回复或需要停用
+
+- 先发 `/status`，记下原任务编号。出现 `unknown` 或「发送结果不明」时，先核对任务记录和手机。即使任务已完成，手机也可能没收到。**不要重发问题或换后端补答**，手动重发可能产生新任务。
+- 停用时，在前台运行 `serve` 的终端按 Ctrl+C 并等进程退出。若由服务管理器启动，停止对应实例并关闭其自动重启。保留配置、队列和收据。停止桥无法撤销已执行的操作。

@@ -229,7 +229,8 @@ class CodexBackend:
                                                   side_effect_state="unknown"))
             if self._terminal or len(events) >= 64 or time.monotonic() >= until:
                 break
-        if not self._terminal and not self._stopping and not self._approval_ids:
+        if (not self._terminal and not self._stopping and not self._approval_ids
+                and self._approval_queue and not self.run.input_pending()):
             while self._approval_queue:
                 approval = self._approval_queue.popleft()
                 rpc = approval["approval_id"]

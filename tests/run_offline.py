@@ -9,11 +9,21 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
+    'test_version.py', 'test_onboarding.py',
     'test_crypto.py', 'test_p1p7.py', 'test_merge.py', 'test_speed.py',
     'test_audit2fix.py', 'test_audit12.py', 'test_receiver_hardening.py',
     'test_media_login_hardening.py', 'test_media_http_diagnostics.py', 'test_delivery_hardening.py',
+    'test_media_integrity.py', 'test_media_read_progress.py',
     'test_worker_state.py', 'test_burst_ownership.py', 'test_latency_trace.py',
     'test_backend_registry.py', 'test_backend_dispatcher.py',
+    'test_qa368_core_state.py', 'test_cli_worker_qa368.py', 'test_qa368_media.py',
+    'test_sender_admission_fence.py',
+    'test_deadletter_scan_r2.py',
+    'test_pepe_registry.py', 'test_pepe_core_dispatcher.py',
+    'test_pepe_input_provenance.py', 'test_remote_tasks.py',
+    'test_remote_inspect.py',
+    'test_output_inspect.py', 'test_output_review.py',
+    'test_pepe_backend.py',
     'test_media_validation.py', 'test_failure_capture.py',
     'test_media_retention.py', 'test_inbox_media_diagnostics.py',
     'test_runtime_logs.py', 'test_supervision_events.py',
@@ -22,6 +32,7 @@ SUITES = [
     'test_attachment_labels.py', 'test_codex_backend.py', 'test_claude_code_backend.py',
     'test_attachment_controls.py',
     'test_attachment_caution.py', 'test_attachment_r1_regressions.py',
+    'test_media_public_cautions_r2.py',
     'test_attachment_terminal_reconcile.py',
     'test_attachment_stage_safety.py',
     'test_attachment_legacy_originals.py',
@@ -29,6 +40,14 @@ SUITES = [
     'test_second_review_managed_paths.py',
     'test_second_review_admission.py',
     'test_second_review_labels.py',
+    'test_image_first_transport.py', 'test_image_first_chain.py', 'test_image_first_send.py',
+    'test_attachment_references_v2.py', 'test_round1_reference_runtime.py',
+    'test_round1_rollback_guard.py',
+    'test_cdn_transport.py', 'test_cdn_process.py', 'test_cdn_upload_integration.py',
+    'test_cdn_trial.py', 'test_cdn_trial_budget.py',
+    'test_recent_context_sequences.py', 'test_recent_context.py',
+    'test_context_reason_diagnostics.py',
+    'test_cloud_context.py', 'test_context_runtime.py',
 ]
 GUARD = '''import os, runpy, socket, sys, tempfile
 from pathlib import Path

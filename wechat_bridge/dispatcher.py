@@ -4,19 +4,67 @@ No provider I/O occurs inside a database transaction. Legacy WorkerState is not
 used as a long-running job lease. Only this module admits managed outbox items.
 """
 import fcntl
+import hashlib
 import json
+import math
 import os
 import re
+import stat
 import time
 import uuid
 from pathlib import Path
 
+from .output_review import blocks_unknown
 from .backend_state import BackendState, digest, encode
-from .store import atomic_write_json, load_json, log, message_receipt_lock, safe_message_id
+from .backends.contract import BackendError
+from .pepe_core import prepare_pepe_request, require_pepe_dispatch_policy, validate_pepe_input
+from .store import atomic_write_json, load_json, log, message_receipt_lock, quarantine_record, safe_message_id
 
 TERMINAL = {"succeeded", "failed", "cancelled", "abandoned"}
 ACTIVE = {"running", "waiting_approval", "cancelling"}
 RESERVED = {"/backend", "/approve", "/cancel", "/status"}
+_MAX_MANAGED_INPUT_BYTES = 1 << 20
+_MAX_MANAGED_QUARANTINE_FILES = 10000
+_MAX_OUTBOX_ENTRIES = 10000
+
+
+class ApprovalCommitUnknown(RuntimeError):
+    """An approval crossed the provider boundary without confirmed accounting."""
+
+
+def _input_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _input_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("managed_input_duplicate_key")
+        result[key] = value
+    return result
+
+
+def _input_constant(value):
+    raise ValueError("managed_input_nonfinite")
+
+
+def _outbox_state(directory):
+    """True means work exists, False empty, None cannot safely inspect.
+
+    pathlib.glob suppresses directory OSError on supported Python versions;
+    an unreadable sender directory must never become an empty admission gate.
+    """
+    try:
+        with os.scandir(directory) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > _MAX_OUTBOX_ENTRIES:
+                    return None
+                if entry.name.endswith(".json"):
+                    return True
+        return False
+    except OSError:
+        return None
 
 
 def managed_inbox(store):
@@ -35,6 +83,8 @@ class Dispatcher:
         self.factory = factory
         self.drivers = {}
         self.lock = None
+        from .delivery_failures import UnresolvedUnknownCache
+        self._send_unknown_cache = UnresolvedUnknownCache()
 
     def acquire(self):
         if self.lock is not None:
@@ -91,13 +141,25 @@ class Dispatcher:
         return False
 
     def _busy(self, db, sender):
+        sending_unknown = self._send_unknown()
+        if sending_unknown is None or sending_unknown:
+            return True
         if db.execute("SELECT 1 FROM jobs WHERE sender=? AND status NOT IN "
                       "('succeeded','failed','cancelled','abandoned') LIMIT 1", (sender,)).fetchone():
             return True
-        if db.execute("SELECT 1 FROM outputs WHERE phase IN ('prepared','publishing','unknown') LIMIT 1").fetchone():
+        if (db.execute("SELECT 1 FROM outputs WHERE phase IN ('prepared','publishing') LIMIT 1").fetchone()
+                or blocks_unknown(self.store, db)):
             return True
-        return self._legacy_busy() or any(Path(self.store.pending_dir).glob("*.json")) or any(
-            Path(self.store.sending_dir).glob("*.json"))
+        return (self._legacy_busy()
+                or _outbox_state(self.store.pending_dir) is not False
+                or _outbox_state(self.store.sending_dir) is not False)
+
+    def _send_unknown(self):
+        from .delivery_failures import unresolved_unknown
+        try:
+            return unresolved_unknown(self.store.base, cache=self._send_unknown_cache)
+        except (OSError, ValueError, RecursionError):
+            return None
 
     def _output(self, db, identity, record, text, kind, job=None):
         output_id = "v1-" + digest([self.account, identity])[:48]
@@ -130,8 +192,21 @@ class Dispatcher:
             rows = db.execute("SELECT id,status FROM jobs WHERE sender=? ORDER BY rowid DESC LIMIT 3", (sender,)).fetchall()
             text = "当前后端：%s\n%s" % (self._route(db, sender)[0], "\n".join(
                 "%s %s" % (row[0], row[1]) for row in rows) or "暂无任务")
-            if db.execute("SELECT 1 FROM outputs WHERE phase='unknown'").fetchone():
-                text += "\n有发送结果不明记录，请本机核对，系统不会自动补发。"
+            if blocks_unknown(self.store, db):
+                text += "\n后端输出发布结果不明，请本机核对，系统不会自动补发。"
+            sending_unknown = self._send_unknown()
+            if sending_unknown is None:
+                text += "\n发送账本无法核对，已暂停新派发与切换；请本机检查。"
+            elif sending_unknown:
+                text += "\n发送结果不明（failed/）：%d条；请按文件SHA核对，不会自动补发。" % len(sending_unknown)
+            pending_state = _outbox_state(self.store.pending_dir)
+            sending_state = _outbox_state(self.store.sending_dir)
+            if pending_state is None or sending_state is None:
+                text += "\n发送目录无法核对，已暂停新派发与切换；请本机检查。"
+            elif sending_state:
+                text += "\n有发送尚未收口，已暂停新派发；请本机核对 sending/，勿自动补发。"
+            if os.path.exists(self.store.quarantine_status_path):
+                text += "\n有输入已隔离，请本机检查state/quarantine；未作为合法任务执行。"
         elif command == "/approve":
             text = "用 /approve 审批ID allow 或 deny；仅对该动作生效一次。"
             if len(words) == 3 and words[2] in ("allow", "deny"):
@@ -172,18 +247,115 @@ class Dispatcher:
         self._output(db, "control:" + mid, record, text, "control")
         return action
 
+    def _read_managed_input(self, path):
+        info = os.lstat(str(path))
+        stamp = _input_stamp(info)
+        raw, record, reason = b"", None, None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            reason = "managed_input_unsafe_file"
+        else:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if _input_stamp(os.fstat(fd)) != stamp:
+                    raise OSError("managed input changed while opening")
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    raw = handle.read(_MAX_MANAGED_INPUT_BYTES + 1)
+            finally:
+                os.close(fd)
+            if _input_stamp(os.lstat(str(path))) != stamp:
+                raise OSError("managed input changed while reading")
+            if len(raw) > _MAX_MANAGED_INPUT_BYTES:
+                reason = "managed_input_too_large"
+            else:
+                try:
+                    record = json.loads(raw, object_pairs_hook=_input_pairs, parse_constant=_input_constant)
+                    # Reject escaped invalid Unicode before later hashing/output.
+                    json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                except (ValueError, UnicodeError, RecursionError):
+                    reason = "managed_input_malformed"
+        if reason is None:
+            if not isinstance(record, dict):
+                reason = "managed_input_not_object"
+            elif record.get("from_user_id") != self.owner_id:
+                reason = "managed_input_identity_mismatch"
+            else:
+                try:
+                    if safe_message_id(record.get("message_id")) != path.stem:
+                        reason = "managed_input_filename_mismatch"
+                except ValueError:
+                    reason = "managed_input_invalid_id"
+                received = record.get("received_at", 0)
+                try:
+                    valid_received = type(received) in (int, float) and math.isfinite(received) and received >= 0
+                except OverflowError:
+                    valid_received = False
+                if (reason is None and (not valid_received
+                        or not isinstance(record.get("text", ""), str)
+                        or not isinstance(record.get("context_token", ""), str)
+                        or not isinstance(record.get("media_paths", []), list)
+                        or any(not isinstance(p, str) for p in record.get("media_paths", []))
+                        or type(record.get("media_failed_count", 0)) is not int
+                        or record.get("media_failed_count", 0) < 0)):
+                    reason = "managed_input_invalid_shape"
+        identity = (repr(stamp).encode("ascii") if reason in (
+            "managed_input_unsafe_file", "managed_input_too_large") else b"")
+        fingerprint = hashlib.sha256(os.fsencode(path.name) + identity
+                                     + hashlib.sha256(raw).digest()).hexdigest()
+        return record, reason, stamp, fingerprint
+
+    def _quarantine_managed_input(self, path, record, reason, stamp, fingerprint):
+        # The private original is moved unchanged, including a foreign owner.
+        # The visible notice exposes only a fixed reason and digest. Neither
+        # isolation nor its receipt marker admits/completes a normal message.
+        summary = {"source": "managed_inbox", "source_file_id": fingerprint,
+                   "source_name_bytes": os.fsencode(path.name).hex(),
+                   "source_size": stamp[2], "owner_status": "unknown"}
+        count = 0
+        with os.scandir(self.store.quarantine_dir) as entries:
+            for _ in entries:
+                count += 1
+                if count >= _MAX_MANAGED_QUARANTINE_FILES:
+                    raise OSError("managed input quarantine capacity exceeded")
+        if isinstance(record, dict) and isinstance(record.get("from_user_id"), str):
+            summary["owner_status"] = "matched" if record["from_user_id"] == self.owner_id else "foreign"
+            summary["observed_owner_digest"] = hashlib.sha256(
+                json.dumps(record["from_user_id"], ensure_ascii=True).encode("ascii")).hexdigest()
+        quarantine_record(self.store, summary, reason)
+        if _input_stamp(os.lstat(str(path))) != stamp:
+            raise OSError("managed input changed before isolation")
+        target = os.path.join(self.store.quarantine_dir, "managed-" + fingerprint + ".json")
+        os.replace(str(path), target)
+        isolated = os.lstat(target)
+        if (stat.S_ISREG(isolated.st_mode) and isolated.st_nlink == 1
+                and isolated.st_uid == os.geteuid()):
+            os.chmod(target, 0o600)
+        for directory in (self.inbox, self.store.quarantine_dir):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
     def ingest(self):
         actions = []
         records = []
         for path in Path(self.inbox).glob("*.json"):
-            record = load_json(str(path))
-            if not isinstance(record, dict) or record.get("from_user_id") != self.owner_id:
-                raise ValueError("managed inbox identity invalid")
-            if safe_message_id(record.get("message_id")) != path.stem:
-                raise ValueError("managed inbox filename mismatch")
-            records.append((record.get("received_at", 0), path.name, path, record))
-        for _, _, path, record in sorted(records):
             with message_receipt_lock(self.store):
+                try:
+                    record, reason, stamp, fingerprint = self._read_managed_input(path)
+                except FileNotFoundError:
+                    continue
+                if reason is not None:
+                    self._quarantine_managed_input(path, record, reason, stamp, fingerprint)
+                    continue
+                records.append((record.get("received_at", 0), path.name, path, record, stamp))
+        for _, _, path, record, stamp in sorted(records):
+            with message_receipt_lock(self.store):
+                try:
+                    if _input_stamp(os.lstat(str(path))) != stamp:
+                        continue
+                except FileNotFoundError:
+                    continue
                 mid, sender = str(record["message_id"]), record["from_user_id"]
                 with self.state.transaction() as db:
                     if not db.execute("SELECT 1 FROM inputs WHERE id=?", (mid,)).fetchone():
@@ -243,42 +415,79 @@ class Dispatcher:
         except Exception:
             self._unknown(job_id, "approval_delivery_unknown")
             return
-        with self.state.transaction() as db:
-            db.execute("UPDATE approvals SET status='consumed' WHERE id=? AND status='deciding'", (approval["id"],))
-            job = self.state.get_job(db, job_id)
-            if job["status"] == "waiting_approval":
-                job.update(status="running", updated_at=self.clock())
-                self.state.put_job(db, job)
+        try:
+            with self.state.transaction() as db:
+                db.execute("UPDATE approvals SET status='consumed' WHERE id=? AND status='deciding'", (approval["id"],))
+                job = self.state.get_job(db, job_id)
+                if job["status"] == "waiting_approval":
+                    job.update(status="running", updated_at=self.clock())
+                    self.state.put_job(db, job)
+        except Exception:
+            diagnostic = {"schema_version": 1, "error_code": "approval_delivery_commit_unknown",
+                          "execution_id": job_id, "attempt_id": approval["attempt_id"],
+                          "approval_id": approval["id"], "action_digest": approval["action_digest"]}
+            try:
+                atomic_write_json(os.path.join(self.store.state_dir, "approval_delivery_unknown",
+                                               digest([job_id, approval["id"]]) + ".json"), diagnostic)
+            except OSError:
+                pass  # Storage failure remains fail-stop; never resend approval.
+            log("approval delivered but accounting unconfirmed; scheduler stopping", job=job_id)
+            raise ApprovalCommitUnknown("approval_delivery_commit_unknown") from None
 
     def _start_next(self):
-        with self.state.transaction() as db:
-            busy = db.execute("SELECT 1 FROM jobs WHERE status IN ('running','waiting_approval','cancelling','unknown')").fetchone()
-            uncertain_output = db.execute("SELECT 1 FROM outputs WHERE phase='unknown' LIMIT 1").fetchone()
-            if busy or uncertain_output or self._legacy_busy():
+        # Ingest already keeps this same fence through a route-change COMMIT.
+        # Sender failed/ publication takes it too, defining one short atomic
+        # order between durable unknown and dispatch/route admission.
+        with message_receipt_lock(self.store):
+            sending_unknown = self._send_unknown()
+            if sending_unknown is None or sending_unknown:
                 return
-            row = db.execute("SELECT payload FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1").fetchone()
-            if not row:
+            # A failed dead-letter write must not leave an uncertain sending/
+            # unit invisible. Preserve it and defer until normal sender recovery
+            # completes; no new backend operation starts during this suffix.
+            if (_outbox_state(self.store.sending_dir) is not False
+                    or _outbox_state(self.store.pending_dir) is None):
                 return
-            job = json.loads(row[0])
-            session = db.execute("SELECT session_id FROM sessions WHERE key=?", (job["conversation_key"],)).fetchone()
-            job.update(status="running", started_at=self.clock(), deadline_at=self.clock() + self.config.get("job_timeout_seconds", 1800),
-                       session_id=session[0] if session else None)
-            self.state.put_job(db, job)
+            with self.state.transaction() as db:
+                busy = db.execute("SELECT 1 FROM jobs WHERE status IN ('running','waiting_approval','cancelling','unknown')").fetchone()
+                row = db.execute("SELECT payload FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1").fetchone()
+                if not row or busy or blocks_unknown(self.store, db) or self._legacy_busy():
+                    return
+                job = json.loads(row[0])
+                session = db.execute("SELECT session_id FROM sessions WHERE key=?", (job["conversation_key"],)).fetchone()
+                job.update(status="running", started_at=self.clock(), deadline_at=self.clock() + self.config.get("job_timeout_seconds", 1800),
+                           session_id=session[0] if session and job["backend_id"] != "pepe" else None)
+                self.state.put_job(db, job)
+        # Driver creation/start and remote journal preparation stay OUTSIDE
+        # the receipt fence, including their model/provider/network work.
         selected = self.config["backends"][job["backend_id"]]
         request = {key: job[key] for key in ("execution_id", "attempt_id", "account_scope", "sender_key",
                    "backend_id", "backend_instance_ref", "conversation_key", "session_id", "deadline_at")}
-        request.update(schema_version=1, cwd=selected["cwd"], execution_policy=selected.get("execution_policy", {"approval": "explicit"}))
-        request["messages"] = []
-        for record in job["records"]:
-            attachments = []
-            for path in record.get("media_paths", []):
-                if os.path.isfile(path):
-                    attachments.append({"path": os.path.realpath(path), "status": "available"})
-                else:
-                    attachments.append({"status": "failed", "count": 1})
-            if record.get("media_failed_count"):
-                attachments.append({"status": "failed", "count": record["media_failed_count"]})
-            request["messages"].append({"message_id": str(record["message_id"]), "text": record.get("text", ""), "attachments": attachments})
+        request["schema_version"] = 1
+        if job["backend_id"] == "pepe":
+            try:
+                validate_pepe_input(job)
+                require_pepe_dispatch_policy(selected)
+                request.update(prepare_pepe_request(self.state, job, selected, self.clock(), clock=self.clock))
+            except BackendError as exc:
+                self._reject_unstarted(job["execution_id"], str(exc))
+                return
+            except Exception:
+                self._unknown(job["execution_id"], "remote_task_prepare_unknown")
+                return
+        else:
+            request.update(cwd=selected["cwd"], execution_policy=selected.get("execution_policy", {"approval": "explicit"}))
+            request["messages"] = []
+            for record in job["records"]:
+                attachments = []
+                for path in record.get("media_paths", []):
+                    if os.path.isfile(path):
+                        attachments.append({"path": os.path.realpath(path), "status": "available"})
+                    else:
+                        attachments.append({"status": "failed", "count": 1})
+                if record.get("media_failed_count"):
+                    attachments.append({"status": "failed", "count": record["media_failed_count"]})
+                request["messages"].append({"message_id": str(record["message_id"]), "text": record.get("text", ""), "attachments": attachments})
         try:
             if self.factory is None:
                 from .backends.registry import create_backend
@@ -289,6 +498,42 @@ class Dispatcher:
             driver.start(request)
         except Exception:
             self._unknown(job["execution_id"], "backend_start_unknown")
+
+    def _reject_unstarted(self, job_id, reason):
+        # Only before driver construction; no remote work can have been sent.
+        with self.state.transaction() as db:
+            job = self.state.get_job(db, job_id)
+            if not job or job["status"] != "running":
+                return
+            job.update(status="failed", side_effect_state="none", error_code=reason,
+                       updated_at=self.clock())
+            self.state.put_job(db, job)
+            self._output(db, "terminal:" + job_id, job["records"][-1],
+                         "任务 %s 未启动（%s）。" % (job_id, reason), "error", job)
+
+    def _pepe_event(self, db, job, event):
+        if event.get("session_id") is not None or event["type"] == "approval_requested":
+            raise ValueError("PEPE does not support sessions or approval interaction")
+        row = db.execute("SELECT payload FROM remote_tasks WHERE execution_id=?",
+                         (job["execution_id"],)).fetchone()
+        remote = json.loads(row[0]) if row else None
+        if (not remote or remote.get("execution_id") != job["execution_id"]
+                or remote.get("attempt_id") != job["attempt_id"]
+                or remote.get("backend_instance_ref") != job["backend_instance_ref"]):
+            raise ValueError("PEPE journal execution mismatch")
+        kind = event["type"]
+        if kind in ("started", "progress", "final"):
+            if (remote["state"] != "bound" or not remote["task_id"]
+                    or event.get("remote_task_id") != remote["task_id"]):
+                raise ValueError("PEPE event task mismatch")
+        elif event.get("remote_task_id") is not None and event["remote_task_id"] != remote["task_id"]:
+            raise ValueError("PEPE event task mismatch")
+        if kind in ("failed", "cancelled") and (
+                remote["state"] != "prepared" or event.get("side_effect_state") != "none"):
+            # A remote terminal state is not proof that PEPE stopped executing.
+            event = dict(event, type="unknown", side_effect_state="unknown",
+                         error_code="remote_stop_unconfirmed")
+        return event
 
     def _mark_cancelling(self, db, job, reason):
         if job["status"] != "cancelling":
@@ -338,6 +583,8 @@ class Dispatcher:
                 return
             from .backends.contract import validate_event
             event = validate_event(event, job_id, job["attempt_id"])
+            if job["backend_id"] == "pepe":
+                event = self._pepe_event(db, job, event)
             event_id = event.get("event_id")
             if not isinstance(event_id, str) or not event_id or len(event_id) > 256:
                 raise ValueError("invalid event id")

@@ -1,19 +1,29 @@
-# 02 · Muse 桥
+# 02 · 用微信和 Muse 对话
 
-[回项目总览](../../00-overview/README.md) · [回仓库首页](../../../README.md) · [打开 Muse 分支](https://github.com/MakubeXMiao/Wbridge/tree/wechat/muse)
+[仓库首页](../../../README.md) · [项目总览](../../00-overview/README.md) · [公共收发与附件](../01-core/README.md)
 
-Muse 使用平台 Hook 与 worker：微信消息进入公共底座，再由 Muse 处理，回复交回公共发送层。平台接线、真实运行配置和验收由 02 负责。
+微信消息由桥接服务接收。Muse 平台定时运行 Hook（检查新消息的脚本），有任务时唤醒助手。助手通过适配器提交回复，再由桥发回微信。
 
-本分支保留既有公开 Muse 版本，没有把 Codex 新分支的公共代码替换进来，也不表示云机已自动更新。
+## 接入前先确认
 
-| 想了解什么 | 入口 |
-| --- | --- |
-| Muse 接线和会话适配 | [适配交接](MUSE-ADAPTER-HANDOFF.md) |
-| 附件保存与回发适配 | [附件适配说明](MUSE-ATTACHMENT-003-ADAPTER.md) |
-| 更新、核版与回退检查 | [部署检查](MUSE-ATTACHMENT-003-DEPLOYMENT.md) |
-| Hook 与 worker 程序 | [hooks/](../../../hooks/) |
-| 公共收发与附件 | [01 公共底座](../01-core/README.md) |
+- 你有权使用这个微信机器人和目标 Muse 旁聊，能在平台管理 Hook、核对实际投递目标。平台须提供 Hook 运行环境（`HATCH_HOOK_RUNTIME`），能唤醒助手并执行适配器。仓库里的测试替身只能用于离线测试。缺少这些能力时，先停在离线验证。
+- 同一机器人只运行一个收件服务（`serve`）。已有实例先核对账号、数据目录和运行中的服务，避免重复收件。测试账号使用独立目录。
 
-运行包、Hook、实际平台提示词和手机结果需要对应同一版本。仓库里的 Hook 定义是模板，不能覆盖线上真实投递目标。
+## 从同一份完整源码准备
 
-Python wheel 不包含 Hook 和平台配置；需要 Muse 接线时使用相同版本的完整源码。当前整理不修改现有微信绑定、云端服务或投递目标。
+固定一个完整提交，配套使用其中的 Python 包、[Hook 脚本](../../../hooks/wechat-inbox-watch.sh)、[助手适配器](../../../hooks/muse-worker.py) 和 [Hook 定义里的提示词](../../../hooks/wechat-inbox-watch.json)。只安装 Python wheel 会缺少平台脚本。更新源码后，还要核对平台实际保存的提示词、脚本和正在使用的 Python 环境。
+
+**不要直接导入仓库模板。** 模板里的 `delivery.to` 是占位符。首次配置先确认 `delivery.surface` 为 `side_chat`，目标确实是你选定的旁聊。选错可能把微信任务投到别处。更新或回退前私下保存原定义，再按[投递目标核对说明](MUSE-ATTACHMENT-003-DEPLOYMENT.md)比较前后的 Hook ID、投递类型和目标。无法确认就不要启用。真实配置、登录凭据、消息和附件请勿公开。
+
+## 怎么验证
+
+1. **离线检查**　在源码根目录用已安装依赖的 Python 运行 `python -I -B hooks/tests/run_offline.py`。这组[离线测试](../../../hooks/tests/run_offline.py)使用模拟数据，无法证明平台已接通。
+2. **手机验证**　在获准的测试环境发一条带独特标记的短消息，核对正确的旁聊被唤醒、手机只收到一次对应回复。再用无隐私的普通图片测试保存和无配文回发。分别记录入队、微信接口接受和手机实收。结果不明时先核对，避免重复发送。
+
+更多说明见[附件取回与回发](MUSE-ATTACHMENT-003-ADAPTER.md)、[图片校验与回发证据](R2-MEDIA-A-HOOK-CONSUMPTION.md)和[跨批对话](CONTINUOUS-CONTEXT.md)。
+
+## 怎么停用
+
+先停用平台上的 Hook 调度，确认没有新唤醒，等正在处理的助手任务结束。已入队的消息仍可能发出。要完全停止收发，再核对并停止该实例的收件服务及其自动拉起机制，确认服务没有重启。保留登录状态、游标、队列、账本和附件，避免恢复时丢失进度。
+
+旧分支 `wechat/muse`、`wechat/codex` 和[早期适配记录](MUSE-ADAPTER-HANDOFF.md)仅供查阅历史。不要跨分支拼装运行文件或沿用旧投递目标。

@@ -200,7 +200,8 @@ value.close()
 
     def test_reject_repo_shared_permissions_and_symlinks(self):
         with self.assertRaises(ValueError): FailureCapture(Path(__file__).parents[1] / "BAD-CAPTURE", enabled=True)
-        os.mkdir(self.root, 0o755)
+        os.mkdir(self.root, 0o700)
+        os.chmod(self.root, 0o755)  # Force the unsafe fixture even under umask 077.
         with self.assertRaises(ValueError): self.make()
         os.chmod(self.root, 0o700)
         link = Path(self.temp.name, "link"); link.symlink_to(self.root, target_is_directory=True)

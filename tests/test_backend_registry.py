@@ -128,6 +128,39 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(BackendError):
             registry.validate_config(config)
 
+    def test_codex_attachment_roots_are_checked_before_factory_without_normalizing_config(self):
+        selected = self.config["backends"]["codex"]
+        for roots in (None, "not-a-list", [True], ["relative"], [os.path.abspath(os.sep)],
+                      [os.path.join(os.path.abspath(os.sep), ".", "..")], ["/bad\x00root"]):
+            with self.subTest(roots=roots):
+                selected["attachment_roots"] = roots
+                for check_runtime in (True, False):
+                    with self.assertRaisesRegex(BackendError, "attachment_roots"):
+                        registry.validate_config(self.config, check_runtime=check_runtime)
+                with mock.patch.object(registry, "_factory") as factory:
+                    with self.assertRaisesRegex(BackendError, "attachment_roots"):
+                        registry.preflight(self.store, self.config, self.session)
+                    factory.assert_not_called()
+        for roots in ([], [os.path.join(self.temp.name, "not-created")],
+                      [os.path.join(self.temp.name, "nested", "..")]):
+            with self.subTest(roots=roots):
+                selected["attachment_roots"] = roots
+                before = copy.deepcopy(self.config)
+                self.assertEqual(registry.validate_config(self.config)["backends"]["codex"]["attachment_roots"], roots)
+                self.assertEqual(self.config, before)
+
+    def test_codex_default_and_symlink_attachment_roots_keep_existing_restriction(self):
+        selected = self.config["backends"]["codex"]
+        root_alias = os.path.join(self.temp.name, "synthetic-root-alias")
+        os.symlink(os.path.abspath(os.sep), root_alias)
+        selected["attachment_roots"] = [root_alias]
+        with self.assertRaisesRegex(BackendError, "attachment_roots"):
+            registry.validate_config(self.config)
+        del selected["attachment_roots"]
+        selected["cwd"] = os.path.abspath(os.sep)
+        with self.assertRaisesRegex(BackendError, "attachment_roots"):
+            registry.validate_config(self.config)
+
     def test_malformed_config_never_falls_back_to_legacy(self):
         path = os.path.join(self.store.state_dir, "backends.json")
         for text in ("{", "null", '{"schema_version":1,"schema_version":2}',

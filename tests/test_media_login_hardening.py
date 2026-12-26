@@ -65,6 +65,95 @@ class HardeningTests(unittest.TestCase):
         return argparse.Namespace(**dict({"text": "synthetic", "image": None, "file": None,
                                          "video": None, "to": None, "context": None}, **kwargs))
 
+    def test_login_and_shared_diagnostics_never_echo_private_fields(self):
+        secret = "SYNTHETIC-PRIVATE"
+        good = {"qrcode": secret, "qrcode_img_content": "https://invalid.example/" + secret}
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(output):
+            for bad in ([secret], {"error": secret}, dict(good, qrcode=[secret]), OSError(secret)):
+                with patch.object(ilink, "http_json", side_effect=[bad]):
+                    self.assertEqual(cli.cmd_login(None), 1)
+            with patch.object(ilink, "http_json", return_value=good):
+                self.assertEqual(cli.cmd_login(None), 0)
+            for path in (self.store.qr_path, self.store.qr_img_path):
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+            sequence = [[secret], OSError(secret), {"status": secret},
+                        {"status": "scaned_but_redirect", "redirect_host": secret + ".invalid"},
+                        {"status": "expired"}, {"status": "scaned"},
+                        dict(self.session(secret, secret, secret), status="confirmed",
+                             baseurl="https://invalid.example/?" + secret)]
+            with patch.object(cli, "http_json", side_effect=sequence), patch.object(cli.time, "sleep"), \
+                    patch.object(ilink, "http_json", return_value=good):
+                self.assertEqual(cli.cmd_wait_login(None), 0)
+            self.assertEqual(load_json(self.store.session_path)["bot_token"], secret)
+            Path(self.store.needs_relogin_path).write_text(secret)
+            self.assertEqual(cli.cmd_status(None), 0)
+            with patch.object(serve, "http_json", side_effect=OSError(secret)):
+                self.assertFalse(serve.probe_token_invalid(self.store, secret, secret))
+            with patch.object(cli, "get_store", side_effect=OSError(secret)):
+                self.assertEqual(cli.cmd_login(None), 1)
+                self.assertEqual(cli.cmd_wait_login(None), 1)
+        self.assertNotIn(secret, output.getvalue())
+        self.assertNotIn("SYNT", output.getvalue())
+        self.assertNotIn("VATE", output.getvalue())
+        self.assertNotIn("invalid.example", output.getvalue())
+        for stage in ("获取二维码", "扫码状态", "重定向", "自动刷新", "登录成功", "需要重新扫码"):
+            self.assertIn(stage, output.getvalue())
+
+    def test_verification_and_storage_failure_stop_without_private_errors(self):
+        secret = "SYNTHETIC-CONFIDENTIAL"
+        atomic_write_json(self.store.qr_path, {"qrcode": secret})
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(output):
+            for status in ("need_verifycode", "verify_code_blocked", "expired", "confirmed"):
+                with patch.object(cli, "http_json", return_value=dict(self.session(), status=status)), \
+                        patch.object(ilink, "http_json", side_effect=RuntimeError(secret)), \
+                        patch.object(cli, "atomic_write_json", side_effect=PermissionError(secret)):
+                    self.assertEqual(cli.cmd_wait_login(None), 1)
+        self.assertNotIn(secret, output.getvalue())
+        self.assertIn("不支持提交手机验证码", output.getvalue())
+        self.assertFalse(Path(self.store.session_path).exists())
+
+    def test_qr_publication_failure_and_restart_never_poll_a_mixed_pair(self):
+        def response(tag):
+            return {"qrcode": tag, "qrcode_img_content": "https://example.invalid/" + tag}
+        def generate(tag):
+            with patch.object(ilink, "http_json", return_value=response(tag)):
+                return cli.cmd_login(None)
+        image = Path(self.store.qr_img_path)
+        record = Path(self.store.qr_path)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch.object(cli, "atomic_write_json", side_effect=OSError("PRIVATE")):
+                self.assertEqual(generate("A"), 1)
+            self.assertFalse(image.exists() or record.exists())
+            self.assertEqual(generate("A"), 0)
+            before = (image.read_bytes(), record.read_bytes())
+            with patch.object(cli, "atomic_write_json", side_effect=OSError("PRIVATE")):
+                self.assertEqual(generate("B"), 1)
+            self.assertEqual(before, (image.read_bytes(), record.read_bytes()))
+            replace = os.replace
+            def fail_image(source, destination):
+                if Path(destination) == image:
+                    raise OSError("PRIVATE")
+                return replace(source, destination)
+            with patch.object(cli, "http_json", return_value={"status": "expired"}), \
+                    patch.object(ilink, "http_json", return_value=response("B")), \
+                    patch.object(os, "replace", side_effect=fail_image):
+                self.assertEqual(cli.cmd_wait_login(None), 1)
+            self.assertEqual(image.read_bytes(), before[0])
+            self.assertEqual(load_json(record)["qrcode"], "B")
+            with contextlib.closing(Store(self.store.base)) as reopened, \
+                    patch.object(cli, "get_store", return_value=reopened), patch.object(cli, "http_json") as poll:
+                self.assertEqual(cli.cmd_wait_login(None), 1)
+                poll.assert_not_called()
+            self.assertEqual(generate("C"), 0)
+            with patch.object(cli, "http_json", return_value={"status": "verify_code_blocked"}) as poll:
+                self.assertEqual(cli.cmd_wait_login(None), 1)
+                self.assertIn("qrcode=C", poll.call_args[0][1])
+            with cli._login_lock(self.store), patch.object(ilink, "http_json") as fetch:
+                self.assertEqual(cli.cmd_login(None), 1)
+                fetch.assert_not_called()
+        self.assertNotIn("PRIVATE", output.getvalue())
+        self.assertIn("不匹配", output.getvalue())
+
     def test_fresh_login_and_same_account_refresh_preserve_data(self):
         self.assertEqual(self.login(dict(self.session(), status="confirmed")), 0)
         atomic_write_json(self.store.last_ctx_path, {"to_user_id": "owner-a", "context_token": "FAKE-CONTEXT"})

@@ -1,54 +1,32 @@
-# 独立账号测试准备
+# 本机 Codex 接入
 
-本说明在候选上传后供 00 集成与用户配合测试。本轮没有执行扫码、启动 serve、发起真实 Codex turn 或放宽 Muse 机主过滤。
+[返回接入选择](README.md) · [配置示例](backends.example.json)
 
-## 版本及目录
+微信桥在运行它的电脑上启动 Codex CLI，以你指定的 `cwd` 为工作目录。桥不会自动列出桌面端的所有项目，也不会接管你最近打开的聊天。续聊只使用这条桥保存的对应会话。
 
-从本公开仓库取完整固定提交；安装须包含适配器及公共 v1 CLI/调度。先记录源码 SHA/dirty、解释器、实际 `wechat_bridge.__file__`、Codex 绝对路径/`--version`、启动时间；不要把当前磁盘 HEAD 倒填到旧进程。
+## 准备
 
-另建独立运行根（例 `/absolute/wbridge-codex-test`）及独立工作目录（例 `/absolute/wbridge-codex-workspace`），均放在 Git 仓库外，权限 0700。首次登录使用全新空运行根，不能在其中预放配置、模板或其他数据。所有测试命令显式设置 `WECHAT_BRIDGE_DIR` 为新运行根。该根下的 `state/`、`media/`、backend DB 与会话不复用 Muse 或旧 Codex relay。`CODEX_HOME` 维持本机已登录配置，不复制 auth 文件，也不另建 key。
+1. 确认运行桥的系统用户已安装 Codex CLI，已用有权使用 Codex 的账号登录。微信扫码只绑定机器人，无法替代 Codex 登录。不要复制认证文件。
+2. 用空的专用工作目录，与微信桥运行目录分开，两者不能互相包含。`workspace-write` 限制写入范围，不能保证工作目录外的文件都不可读。
 
-仅先执行 `<Codex绝对路径> --version` 与 `<Codex绝对路径> login status`。预期显示 ChatGPT 已登录；如果未登录，暂停真实模型测试，由用户自行完成同账号登录，不读取认证文件寻找 token。记录状态类别，不记录输出中的账号/凭据片段。
+## 配置并试用
 
-先将本目录 `backends.example.json` 的路径与实例名替换，**仅保存到运行根以外**，例如 `/absolute/wbridge-codex-prep/backends.json`，权限 0600。此时不要创建新运行根中的 `state/backends.json`。`account_scope` 使用独立测试标识；公共层同时绑定实际登录 bot 和 owner。`attachment_roots` 只包含测试工作目录与该新运行根的 media。模型可选，不随意扩大其他配置。
+**向导和手工方式二选一。** 首次使用推荐按[仓库首页的本机 Codex 向导](../../../README.md#先用本机-codex-收一条消息)操作。默认工作目录为 `~/wbridge-work`，可用 `--workspace` 指定其他绝对路径。首次预检和扫码时保持参数一致，无需提供配置文件。
 
-## 首次扫码、配置与启动次序
+**如果 `setup --scan` 已成功**，向导已完成绑定并写入 `state/backends.json`。直接[运行 doctor 并启动](README.md#预检和启动)，跳过下方手工步骤，不要再扫码或覆盖配置。中断时先[按提示续办](README.md#首次绑定微信)。
 
-按[公共启动指南](../01-core/QUICKSTART-V1.md)使用完整集成版本；以下命令中的绝对路径均须替换。`WBR_PYTHON` 必须指向已安装该固定版本的同一个解释器，后续不要混用系统 Python、另一 venv 或旧 relay 的包。先创建空运行根并扫码：
+### 仅手工方式
 
-```sh
-export WBR_PYTHON=/absolute/wbridge-venv/bin/python
-export WECHAT_BRIDGE_DIR=/absolute/wbridge-codex-test
-mkdir -m 700 "$WECHAT_BRIDGE_DIR"
-mkdir -m 700 /absolute/wbridge-codex-workspace
-"$WBR_PYTHON" -m wechat_bridge login
-"$WBR_PYTHON" -m wechat_bridge wait-login
-```
+尚未绑定时，先按[手工步骤](README.md#手工方式)绑定微信。`wait-login` 成功后，按[本机示例](backends.example.json)创建 `$WECHAT_BRIDGE_DIR/state/backends.json`，仅允许自己读写。
 
-`mkdir` 若提示运行根已存在，先核实目录归属，不删除旧状态或在未知目录继续绑定。由用户用**另一微信账号**扫码，待 `wait-login` 明确成功，确认得到新的 bot/owner 绑定；同一个 bot 只运行一个收件服务。若失败，或扫描结果仍是 Muse/旧 relay 所用 bot，停止本次启动并保留状态排查，不放宽过滤、不竞争轮询。
+- 保留 `default_backend` 为 `codex`。为本实例设置独立的 `account_scope` 和 `instance_id`。
+- `command` 数组只填 Codex 可执行文件的绝对路径，`cwd` 填已建好的工作目录。将 `attachment_roots` 的占位路径改为实际工作目录与本实例的 `media` 目录。文件在路径检查后仍可能变化，先只用文字测试。
+- 保留示例的审批和沙箱设置，按[预检和启动](README.md#预检和启动)操作。
 
-仅在上述绑定成功且归属核对通过后，将准备好的模板放入运行根，再检查配置和启动：
+### 两种方式的审批
 
-```sh
-cp /absolute/wbridge-codex-prep/backends.json "$WECHAT_BRIDGE_DIR/state/backends.json"
-chmod 600 "$WECHAT_BRIDGE_DIR/state/backends.json"
-"$WBR_PYTHON" -m wechat_bridge backend-check
-"$WBR_PYTHON" -m wechat_bridge backends status
-"$WBR_PYTHON" -m wechat_bridge serve
-```
+收到审批请求时，核对动作与目录，只对本次操作使用提示中的 `/approve <审批ID> allow` 或 `/approve <审批ID> deny`。并非每个动作都会请求审批。检测到疑似凭据、HTTP 链接或过长摘要时会拒绝该请求。检测覆盖有限，请勿在消息、路径和命令中放密钥。
 
-逐条执行；任一预检失败先修正，两个预检均成功后才运行 `serve`。首次扫码前放入配置会触发公共登录的未知归属数据保护，不能为此移除保护或清空状态。公共预检仅检查配置、路径、适配工厂及本地身份；`provider_auth: not_checked` 和 `wechat_token_validity: not_checked` 不证明真实认证、模型生成或手机收件成功。
+## 失败与停用
 
-## 实测记录
-
-先完成代码上传和集成 QA，再由用户在新 bot 发合成测试消息：
-
-1. 新任务正常回复；第二轮明确引用首轮合成标记，确认仅续接本测试 thread。
-2. `/backend` 查看路由；仅空闲切换。未配置 CC/Muse 时拒绝不可用目标，不临时复用其他 bot/state。
-3. 以测试目录内无敏感内容的动作触发一次命令/小型文件修改审批。核对动作摘要、公共审批 ID；分别测试 `/approve <id> deny` 和新请求 `/approve <id> allow`。普通“好”不得批准；过期/重复/错发送者应拒绝。
-4. `/cancel <execution-id>`、任务超时与审批期间断开后重启；确认不会发布迟到答案或自动重做副作用。中断回执与“副作用已撤销”分别判断。
-5. 可选测试该独立 media 内的合成图片；文件失败标记必须明确，不能声称看到了未下载图片。
-
-每项记录完整代码 SHA、dirty、解释器/包路径、Codex 版本、重启时间、脱敏 execution/attempt/thread/turn 关联、终态、微信 API 接受时间和手机实际收到。真实 final、续聊、审批往返、取消、sandbox、微信闭环在取得记录前均为**未测**。
-
-停止测试时只停止测试根对应的服务和 owned 执行器，保留 DB/游标/收据；未决 unknown 按 01 对账流程处理，不删除状态后重试。Muse 的现有运行目录、Hook、机主绑定和生产代码不随此测试修改。
+先按[未收到回复和停用说明](README.md#没收到回复或需要停用)核对，勿重复提交。需要中止时，在微信发送 `/cancel <任务编号>`，将尖括号及其内容换成原编号。收到取消请求的回执后，仍要确认任务是否停止以及文件是否已修改。

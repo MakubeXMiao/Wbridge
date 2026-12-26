@@ -3,7 +3,8 @@
 把微信消息接到你的个人 AI 助手，支持文本、图片、语音、视频、文件双向收发。
 """
 
-__version__ = "0.2.0"
+# Keep this literal so setuptools can read it without importing runtime dependencies.
+__version__ = "0.3.0.dev0"
 
 from .ilink import DEFAULT_API, CDN_BASE, split_text
 from .crypto import parse_aes_key

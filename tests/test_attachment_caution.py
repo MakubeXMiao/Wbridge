@@ -135,7 +135,7 @@ class CautionRuntimeTests(unittest.TestCase):
         self.assertEqual(len(originals), 3)
         self.assertEqual(ledger.register_context(f.scope, batch["context"])["used"], 4)
 
-    def test_public_png_pdf_empty_caption_has_no_extra_physical_unit(self):
+    def test_public_png_pdf_empty_caption_has_one_budgeted_image_notice(self):
         f = self.fixture
         image = f.receive(f.message(attachments=[("image", self.fixtures.png(), None)]))
         pdf = f.file(name="SYNTHETIC.pdf")
@@ -144,12 +144,13 @@ class CautionRuntimeTests(unittest.TestCase):
         result = f.success(f.call(batch, "reply", {"attachment_ids": ids}))
         ledger = self.fixtures.runtime.ledger(f.worker.store)
         job = ledger.job_status(f.scope, result["job_id"])
-        self.assertEqual([unit["kind"] for unit in job["units"]], ["attachment", "attachment"])
+        self.assertEqual([unit["kind"] for unit in job["units"]], ["text", "attachment", "attachment"])
+        self.assertEqual(job["units"][0]["text"], "图片类来件已存字节：可读校验通过；来源完整性未核实。")
         messages, originals = f.send_spy()
         f.flush()
-        self.assertEqual(len(messages), 2)
+        self.assertEqual(len(messages), 3)
         self.assertEqual(len(originals), 2)
-        self.assertEqual(ledger.register_context(f.scope, batch["context"])["used"], 2)
+        self.assertEqual(ledger.register_context(f.scope, batch["context"])["used"], 3)
 
     def test_actual_cli_empty_caption_risky_file_consumes_two_physical_units(self):
         f = self.fixture

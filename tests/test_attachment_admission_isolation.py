@@ -316,7 +316,7 @@ raise SystemExit(91)
                     path.chmod(0o644)
                 else:
                     record["type" if variant == "type" else "schema_version"] = (
-                        "attachment_group_v2" if variant == "type" else True if variant == "bool_schema" else 2)
+                        "attachment_group_v2" if variant == "type" else True if variant == "bool_schema" else 3)
                     atomic_write_json(str(path), record)
                 # Terminal maintenance is cursor-bounded and cannot substitute
                 # for global preflight of every current pending journal.

@@ -3,10 +3,29 @@
 import copy
 import math
 import re
+from pathlib import Path
 
 
 class BackendError(ValueError):
     """A public, credential-free backend configuration or protocol failure."""
+
+
+def normalize_attachment_roots(roots, *, resolve_paths=True):
+    """Existing Codex root rules shared by preflight and adapter construction.
+
+    Structural-only validation does not resolve paths for a different host.
+    The caller retains its original configuration; returned Paths are separate.
+    """
+    if not isinstance(roots, list) or not all(
+            isinstance(p, str) and "\x00" not in p and Path(p).is_absolute() for p in roots):
+        raise BackendError("codex_attachment_roots_invalid")
+    try:
+        normalized = [Path(p).resolve() if resolve_paths else Path(p) for p in roots]
+    except (OSError, ValueError, RuntimeError):
+        raise BackendError("codex_attachment_roots_unresolvable") from None
+    if any(p == Path(p.anchor) or all(part == ".." for part in p.parts[1:]) for p in normalized):
+        raise BackendError("codex_attachment_root_too_broad")
+    return normalized
 
 
 EVENT_TYPES = frozenset(("started", "progress", "approval_requested", "final",

@@ -3,6 +3,8 @@
 import argparse
 from contextlib import closing, contextmanager
 import fcntl
+import hashlib
+import stat
 import json
 import os
 import sqlite3
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 import urllib.parse
 import uuid
 
+from . import __version__
 from .ilink import (
     DEFAULT_API, QR_MAX_REFRESH, auth_headers, fetch_qrcode, http_json,
     is_token_invalid, resp_ok, send_message, app_headers,
@@ -21,7 +24,7 @@ from .serve import probe_token_invalid
 from .serve import run as serve_run
 from .store import (
     RELOGIN_NOTIFIED_PATH, Store, atomic_write_json, load_json,
-    mark_needs_relogin, masked,
+    mark_needs_relogin,
 )
 
 
@@ -31,15 +34,30 @@ def get_store():
     return Store(base)
 
 
+def _pending_setup(store):
+    from .onboarding import setup_pending
+    if setup_pending(store.state_dir):
+        print("此目录的首次设置尚未完成。请运行 doctor，沿用原 setup 参数续办，不要重新绑定。")
+        return True
+    return False
+
+
 def cmd_login(args):
-    store = get_store()
-    qrcode, _ = fetch_qrcode(
-        lambda obj: atomic_write_json(store.qr_path, obj),
-        store.qr_img_path,
-    )
+    try:
+        store = get_store()
+        with _login_lock(store):
+            if _pending_setup(store):
+                return 1
+            qrcode, _ = fetch_qrcode(
+                lambda obj: atomic_write_json(store.qr_path, obj),
+                store.qr_img_path,
+            )
+    except Exception:
+        print("生成二维码失败，请确认服务和其他登录已停止，检查目录权限后重试。")
+        return 1
     if not qrcode:
         return 1
-    print("二维码图片已保存: %s" % store.qr_img_path)
+    print("二维码已保存到数据目录的 qrcode.png（默认 ~/workspace/wechat-bridge，可用 WECHAT_BRIDGE_DIR 指定）。")
     print("请用手机微信扫码，扫完后运行: python3 -m wechat_bridge wait-login")
     return 0
 
@@ -136,19 +154,41 @@ def _save_login_session(store, session):
 
 
 def cmd_wait_login(args):
-    store = get_store()
     try:
+        store = get_store()
         with _login_lock(store):
+            if _pending_setup(store):
+                return 1
             return _wait_login_locked(args, store)
-    except (OSError, RuntimeError) as error:
-        print("登录未完成: %s" % error)
+    except Exception:
+        print("扫码确认未完成，请检查数据目录权限、二维码和登录锁，确认服务已停止再重试。")
         return 1
 
 
-def _wait_login_locked(args, store):
+def _qr_matches(store, qr):
+    if "image_sha256" not in qr:
+        return True  # Legacy records predate paired publication.
+    try:
+        fd = os.open(store.qr_img_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077 and 0 < info.st_size <= 1 << 20
+                    and hashlib.sha256(stream.read((1 << 20) + 1)).hexdigest() == qr["image_sha256"])
+    except OSError:
+        return False
+
+
+def _wait_login_locked(args, store, *, save_session=None, check_setup=None, refresh_qr=None):
+    save_session = save_session or _save_login_session
+    retry = "沿用原 setup 参数加 --resume --scan" if check_setup else "重新运行 login"
+
     qr = load_json(store.qr_path)
-    if not qr or not qr.get("qrcode"):
+    if not isinstance(qr, dict) or not isinstance(qr.get("qrcode"), str) or not qr["qrcode"].strip():
         print("没有待扫码的二维码，请先运行: python3 -m wechat_bridge login")
+        return 1
+    if not _qr_matches(store, qr):
+        print("二维码与登录记录不匹配，请重新运行 login 后扫码。")
         return 1
     qrcode = qr["qrcode"]
     api = qr.get("api") or DEFAULT_API
@@ -159,29 +199,34 @@ def _wait_login_locked(args, store):
         url = api + "/ilink/bot/get_qrcode_status?qrcode=" + urllib.parse.quote(qrcode, safe="")
         try:
             resp = http_json("GET", url, app_headers(), None, timeout=45)
-        except Exception as e:
-            print("轮询出错，2 秒后重试: %s" % e)
+        except Exception:
+            print("扫码状态请求失败，2 秒后重试。若持续失败请检查网络。")
             time.sleep(2)
             continue
         if not isinstance(resp, dict):
             # 二次审查 P3-5：服务端偶发返回 JSON 数组体，旧实现下一行
             # resp.get(...) 直接 AttributeError 把 wait-login 打崩。
             # 按轮询失败处理：记一笔、等 2 秒继续，dict 行为完全不变。
-            print("轮询返回非 dict 响应，2 秒后重试: %s" % str(resp)[:200])
+            print("扫码状态响应格式异常，2 秒后重试。")
             time.sleep(2)
             continue
+        if check_setup is not None:
+            check_setup()
         status = resp.get("status")
         if status == "expired" and refresh_left > 0:
             refresh_left -= 1
             print("二维码已过期，自动刷新（剩余 %d 次）…" % refresh_left)
-            qrcode, _ = fetch_qrcode(
-                lambda obj: atomic_write_json(store.qr_path, obj),
-                store.qr_img_path,
-            )
+            if refresh_qr is not None:
+                qrcode = refresh_qr()
+            else:
+                qrcode, _ = fetch_qrcode(
+                    lambda obj: atomic_write_json(store.qr_path, obj), store.qr_img_path,
+                )
             if not qrcode:
-                print("刷新二维码失败。")
+                print("刷新二维码失败，请检查网络和目录权限后%s。" % retry)
                 return 1
-            print("新二维码已生成: %s，请重新扫码" % store.qr_img_path)
+            api = DEFAULT_API
+            print("新二维码已保存到数据目录的 qrcode.png，请重新扫码。")
             continue
         if status == "wait":
             pass
@@ -195,24 +240,29 @@ def _wait_login_locked(args, store):
                 "ilink_user_id": resp.get("ilink_user_id"),
                 "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            if not _save_login_session(store, session):
+            if not save_session(store, session):
                 return 1
             print("登录成功，会话已保存到本地受限权限文件。")
             return 0
         elif status == "expired":
-            print("二维码已过期且刷新次数用完，请重新运行 login。")
+            print("二维码已过期且刷新次数用完，请%s。" % retry)
             return 1
         elif status == "need_verifycode":
-            print("手机上显示了验证码，请重新运行 login 并按手机提示操作。")
+            print("当前版本不支持提交手机验证码，本次登录已停止。请勿反复扫码或分享验证码。")
             return 1
         elif status == "verify_code_blocked":
-            print("验证失败次数过多，请重新运行 login。")
+            print("验证次数已受限，请停止重试并按手机提示处理。")
             return 1
         elif status == "scaned_but_redirect":
             host = resp.get("redirect_host")
-            if host:
-                api = host if host.startswith("http") else "https://" + host
-                print("切换到重定向地址继续轮询: %s" % api)
+            if not isinstance(host, str) or not host.strip():
+                print("扫码重定向响应格式异常，请%s。" % retry)
+                return 1
+            api = host if host.startswith("http") else "https://" + host
+            if check_setup is not None:
+                from .onboarding import check_login_url
+                check_login_url(api)
+            print("扫码服务已重定向，继续等待确认。")
             continue
         elif status == "binded_redirect":
             # 审查第 8 项：带 bot_token 时与 confirmed 一样落盘保存会话。
@@ -226,7 +276,7 @@ def _wait_login_locked(args, store):
                     "ilink_user_id": resp.get("ilink_user_id"),
                     "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
-                if not _save_login_session(store, session):
+                if not save_session(store, session):
                     return 1
                 print("该 Bot 已绑定到当前实例，会话已保存。")
                 return 0
@@ -242,14 +292,16 @@ def _wait_login_locked(args, store):
             print("该 Bot 已绑定到当前实例，无需重复登录（未返回新 token，沿用已有会话）。")
             return 0
         else:
-            print("未知状态 %r，继续等待…" % (status,))
+            print("扫码状态暂时无法识别，继续等待确认。")
         time.sleep(1)
-    print("等待超时（10 分钟），请重新运行 login。")
+    print("等待超时（10 分钟），请%s。" % retry)
     return 1
 
 
 def cmd_serve(args):
     store = get_store()
+    if _pending_setup(store):
+        return 1
     session = load_json(store.session_path)
     if not _valid_session(session):
         print("缺少有效登录凭据或机主 ID，请先运行 login / wait-login。")
@@ -317,6 +369,57 @@ def cmd_backend_check(args):
     return 0 if result["ok"] and result["state"]["database"] != "unavailable_or_incompatible" else 1
 
 
+_REVIEW_ARGS = {
+    "output-review-capture": set(),
+    "output-review-plan": {"output_id"},
+    "output-review-import": {"plan_sha256"},
+    "output-review-revoke": {"decision_id"},
+    "output-abandon": {"output_id", "decision_id"},
+}
+
+
+def _cmd_output_review(args):
+    from . import output_maintenance_profile as authority, output_review
+    try:
+        if args.action == "output-review-capture":
+            result = {"window": authority.capture_writer(args.base)}
+        elif args.action == "output-review-plan":
+            result = output_review.plan_output(args.base, args.output_id)
+        elif args.action == "output-review-import":
+            result = {"decision_id": authority.import_decision(args.base, args.plan_sha256)}
+        elif args.action == "output-review-revoke":
+            authority.revoke_decision(args.base, args.decision_id)
+            result = {"revoked": True}
+        elif args.action == "output-abandon":
+            result = output_review.abandon_output(args.base, args.output_id, args.decision_id)
+        else:
+            return 1
+    except Exception as error:
+        # Neither transcript nor process/SQLite/filesystem exception text is public.
+        code = str(error) if isinstance(error, authority.ReviewError) else "output_review_unavailable"
+        print(json.dumps({"ok": False, "error": code, "restart_authorized": False}))
+        return 1
+    print(json.dumps(dict(result, ok=True, restart_authorized=False), sort_keys=True))
+    return 0
+
+
+def cmd_backends(args):
+    if args.action == "status":
+        return cmd_backend_check(args)
+    from .remote_inspect import RemoteInspectError, inspect_remote_task
+    from .output_inspect import OutputInspectError, inspect_output
+    base = _backend_readonly_store().base if args.base is None else args.base
+    try:
+        result = (inspect_output(base, args.output_id) if args.action == "output-inspect"
+                  else inspect_remote_task(base, args.execution_id))
+    except (RemoteInspectError, OutputInspectError) as error:
+        result = {"ok": False, "error": str(error), "inspection_only": True}
+        if args.action == "output-inspect":
+            result["execution_allowed"] = False
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    return 0 if result["ok"] else 1
+
+
 def _send_target(store, session, args):
     ctx = load_json(store.last_ctx_path) or {}
     to_user_id = args.to or ctx.get("to_user_id") or session.get("ilink_user_id")
@@ -332,6 +435,56 @@ def _handle_send_token_invalid(store, baseurl, session):
     else:
         print("发送返回 -14，但探活正常（可能限流），未标记失效，稍后再试。")
     return 1
+
+
+def _cli_send_callbacks(stage, budget, observed):
+    """Observe existing physical-send boundaries without adding retry state."""
+    units = observed.setdefault(stage, {})
+
+    def before(index, total):
+        # The sender has not crossed its HTTP boundary while admission runs.
+        # A rejected reservation/epoch check is therefore definitely unsent.
+        units[index] = "proven_unsent"
+        allowed = budget.before(index, total) if budget is not None else True
+        units[index] = "accepted" if allowed is False else "submitting"
+        return allowed
+
+    def result(index, total, response):
+        if budget is not None:
+            budget.result(index, total, response)
+        units[index] = "accepted" if resp_ok(response) else "unknown"
+    return {"before_send": before, "on_result": result}
+
+
+def _cli_send_result(store, operation_key, observed, current, *, failed=False, response=False):
+    """Safe bounded diagnostics; API acceptance never means phone receipt."""
+    units = observed.setdefault(current, {})
+    if failed:
+        if not units:
+            units[0] = "unknown" if response else "proven_unsent"
+        else:
+            for index, state in list(units.items()):
+                if state == "submitting":
+                    units[index] = "unknown"
+    elif not units:
+        # A completed return can carry acceptance evidence without new calls.
+        units[0] = "accepted"
+    for stage, values in observed.items():
+        counts = {state: list(values.values()).count(state)
+                  for state in ("accepted", "unknown", "proven_unsent")}
+        try:
+            print("%s: accepted=%d unknown=%d proven_unsent=%d（accepted 仅指 API 接纳）" % (
+                stage, counts["accepted"], counts["unknown"], counts["proven_unsent"]))
+        except Exception:
+            pass
+        # Reuse the bounded diagnostic sink; no body, context or credentials.
+        try:
+            from .runtime_logs import append_supervision_event
+            append_supervision_event(store.state_dir, dict(
+                event="cli_send_result", operation_key=operation_key, stage=stage,
+                **counts, observation="operation_snapshot", evidence_scope="api_not_phone"))
+        except Exception:
+            pass
 
 
 def cmd_send(args):
@@ -359,15 +512,19 @@ def cmd_send(args):
     baseurl = (session.get("baseurl") or DEFAULT_API).rstrip("/")
     # 每次新的 CLI 操作有独立身份；本次操作的配文和媒体也各自独立。
     operation_key = "cli:%s" % uuid.uuid4().hex
+    print("本次操作: %s；新命令是新发送，不是同操作重试。" % operation_key, flush=True)
     from .attachment_runtime import send_budget, initialize
     budget = None
+    observed = {}
+    stage = "prepare"
     try:
         # CLI is a supported first entry point too. An old/unregistered
         # context has no proven balance and must not bypass cutover.
         initialize(store)
         if media_path:
             if not os.path.exists(media_path):
-                print("文件不存在: %s" % media_path)
+                _cli_send_result(store, operation_key, observed, "media", failed=True)
+                print("文件不存在，未发送。")
                 return 1
             from .attachment_caution import append_download_caution
             caption_text = append_download_caution(args.text or "", [
@@ -375,67 +532,73 @@ def cmd_send(args):
             # P3：配文先作为独立文本发（媒体函数不再发配文，避免重试重复发）
             # 审查第 8 项：配文响应也要判成败，旧实现完全不查。
             if caption_text:
+                stage = "caption"
                 budget = send_budget(store, to_user_id, session["bot_token"],
                                      context_token, operation_key + ":caption")
-                options = {"before_send": budget.before, "on_result": budget.result} if budget else {}
+                options = _cli_send_callbacks(stage, budget, observed)
                 resp = send_message(baseurl, session["bot_token"], to_user_id,
                                     caption_text, context_token,
                                     client_key=operation_key + ":caption", pace=0, **options)
                 if is_token_invalid(resp):
+                    _cli_send_result(store, operation_key, observed, stage, failed=True, response=True)
                     return _handle_send_token_invalid(store, baseurl, session)
                 if not resp_ok(resp):
-                    print("配文发送失败: %s" % str(resp)[:300])
+                    _cli_send_result(store, operation_key, observed, stage, failed=True, response=True)
+                    print("配文未获 API 接纳；不要把新命令当作原操作重试。")
                     return 1
+                _cli_send_result(store, operation_key, observed, stage)
+            stage = "media"
             budget = send_budget(store, to_user_id, session["bot_token"],
                                  context_token, operation_key + ":media")
-            options = {}
+            options = _cli_send_callbacks(stage, budget, observed)
             if budget is not None:
                 budget.prepare()
-                options.update(before_send=budget.before, on_result=budget.result)
             resp = send_media_message(baseurl, session["bot_token"], to_user_id,
                                       context_token, media_path,
                                       media_type_from_path(media_path),
                                       client_key=operation_key + ":media", **options)
         else:
+            stage = "text"
             budget = send_budget(store, to_user_id, session["bot_token"],
                                  context_token, operation_key + ":text")
-            options = {"before_send": budget.before, "on_result": budget.result} if budget else {}
+            options = _cli_send_callbacks(stage, budget, observed)
             resp = send_message(baseurl, session["bot_token"], to_user_id,
                                 args.text, context_token,
                                 client_key=operation_key + ":text", pace=0, **options)
-    except Exception as e:
+    except Exception:
         if budget is not None:
             try:
                 budget.abort()
             except Exception:
                 pass
-        print("发送出错: %s" % e)
+        _cli_send_result(store, operation_key, observed, stage, failed=True)
+        print("发送未完成；配文可能已接纳，结果不明单元不能自动重发。")
         return 1
     if is_token_invalid(resp):
+        _cli_send_result(store, operation_key, observed, stage, failed=True, response=True)
         return _handle_send_token_invalid(store, baseurl, session)
     # 审查第 8 项：旧实现只查 -14，其余一律打印结果返回 0 ——服务端回
     # {"ret": -2} 也报「发送成功」。改用 resp_ok 与 serve 同一判据。
     if not resp_ok(resp):
-        print("发送失败: %s" % str(resp)[:300])
+        _cli_send_result(store, operation_key, observed, stage, failed=True, response=True)
+        print("发送未获 API 接纳；本次操作需核对。")
         return 1
-    print("发送结果: %s" % str(resp)[:300])
+    _cli_send_result(store, operation_key, observed, stage)
+    print("发送结果: API 已接纳；手机实收需另行确认。")
     return 0
 
 
 def cmd_status(args):
     store = get_store()
+    status_unavailable = False
     session = load_json(store.session_path)
     print("== 登录状态 ==")
-    if session and session.get("bot_token"):
-        print("已登录  bot_id=%s  user_id=%s"
-              % (session.get("ilink_bot_id"), session.get("ilink_user_id")))
-        print("baseurl=%s  登录时间=%s" % (session.get("baseurl"), session.get("saved_at")))
-        print("bot_token=%s（已脱敏）" % masked(session.get("bot_token")))
+    if _valid_session(session):
+        print("本地已保存登录凭据，未检查在线有效性。")
     else:
         print("未登录（请先运行 login / wait-login）")
     if os.path.exists(store.needs_relogin_path):
-        with open(store.needs_relogin_path, encoding="utf-8") as f:
-            print("!! 需要重新扫码登录: %s" % f.read().strip())
+        print("!! 需要重新扫码登录，请运行 login / wait-login。")
     print("== 运行状态 ==")
     pid = None
     if os.path.exists(store.pid_path):
@@ -474,6 +637,16 @@ def cmd_status(args):
         failed_n = 0
     print("inbox: %d 条，outbox/pending: %d 条待发送，outbox/sending: %d 条发送中，outbox/failed: %d 条死信"
           % (inbox_n, pending_n, sending_n, failed_n))
+    from .delivery_failures import unresolved_unknown
+    try:
+        unknown = unresolved_unknown(store.base)
+        print("发送结果待核对: %d 条（failed/）" % len(unknown))
+        if unknown:
+            print("未决文件: %s%s" % (", ".join(row["file"] for row in unknown[:10]),
+                                    " 等" if len(unknown) > 10 else ""))
+    except (OSError, ValueError, TypeError, RecursionError):
+        status_unavailable = True
+        print("发送结果待核对: 无法读取，不能视为 0；请保留账本并本机核对。")
     try:
         quarantine_n = len([name for name in os.listdir(store.quarantine_dir)
                             if name.endswith(".json")])
@@ -485,10 +658,10 @@ def cmd_status(args):
         "存在" if quarantine_notice else "无"))
     if quarantine_n or quarantine_n is None or quarantine_notice:
         # 不读取或显示原始隔离内容，其中可能含消息正文与认证信息。
-        print("!! 接收数据需人工检查: %s" % store.quarantine_dir)
+        print("!! 接收数据需人工检查，请在本机查看 state/quarantine。")
     ctx = load_json(store.last_ctx_path)
     print("最近会话: %s" % ("有" if ctx else "无（需先在微信里发一条消息）"))
-    return 0
+    return 1 if status_unavailable else 0
 
 
 def cmd_media_gc(args):
@@ -507,7 +680,11 @@ def cmd_media_gc(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="微信 iLink / Clawbot Bot 桥接")
+    p.add_argument("--version", action="version", version="wechat-bridge " + __version__,
+                   help="显示当前命令使用的公共包版本并退出")
     sub = p.add_subparsers(dest="cmd", required=True)
+    from . import onboarding
+    onboarding.add_commands(sub)
     sub.add_parser("login", help="获取登录二维码")
     sub.add_parser("wait-login", help="轮询扫码状态完成登录")
     sub.add_parser("serve", help="常驻收发消息")
@@ -521,7 +698,13 @@ def main(argv=None):
     sub.add_parser("status", help="查看登录和运行状态")
     sub.add_parser("backend-check", help="只读检查后端配置、安装和本地状态；不运行模型")
     bp = sub.add_parser("backends", help="后端诊断")
-    bp.add_argument("action", choices=("status",), help="只读后端状态")
+    bp.add_argument("--decision-id", help="已导入的单条决定 ID")
+    bp.add_argument("--plan-sha256", help="本机维护计划摘要")
+    bp.add_argument("action", choices=("status", "remote-inspect", "output-inspect", *_REVIEW_ARGS),
+                    help="status 检查配置；remote-inspect/output-inspect 零写检查指定记录，不恢复任务")
+    bp.add_argument("--execution-id", help="remote-inspect 必填：原 execution ID")
+    bp.add_argument("--output-id", help="output-inspect、output-review-plan、output-abandon 必填的原 output ID")
+    bp.add_argument("--base", help="原状态根目录，离线维护时必填")
     gc = sub.add_parser("media-gc", help="媒体保留计划；默认只读，清理须离线维护")
     gc.add_argument("--base")
     gc.add_argument("--ttl-seconds", type=int, default=7*86400)
@@ -531,14 +714,35 @@ def main(argv=None):
     gc.add_argument("--apply", action="store_true")
     gc.add_argument("--offline-maintenance", action="store_true")
     args = p.parse_args(argv)
+    if args.cmd == "backends":
+        if args.action in _REVIEW_ARGS:
+            supplied = {k for k in ("decision_id", "plan_sha256", "output_id", "execution_id")
+                        if getattr(args, k) is not None}
+            if not args.base or supplied != _REVIEW_ARGS[args.action]:
+                p.error("invalid output review arguments, explicit --base required")
+            return _cmd_output_review(args)
+        if args.decision_id is not None or args.plan_sha256 is not None:
+            p.error("decision and plan apply only to output review")
+        if args.action == "remote-inspect" and not args.execution_id:
+            p.error("backends remote-inspect requires --execution-id")
+        if args.action == "output-inspect" and not args.output_id:
+            p.error("backends output-inspect requires --output-id")
+        if args.action != "remote-inspect" and args.execution_id is not None:
+            p.error("--execution-id applies only to backends remote-inspect")
+        if args.action != "output-inspect" and args.output_id is not None:
+            p.error("--output-id applies only to backends output-inspect")
+        if args.action == "status" and args.base is not None:
+            p.error("--base applies only to backends remote-inspect/output-inspect")
     fn = {
+        "setup": onboarding.setup,
+        "doctor": onboarding.doctor,
         "login": cmd_login,
         "wait-login": cmd_wait_login,
         "serve": cmd_serve,
         "send": cmd_send,
         "status": cmd_status,
         "backend-check": cmd_backend_check,
-        "backends": cmd_backend_check,
+        "backends": cmd_backends,
         "media-gc": cmd_media_gc,
     }
     return fn[args.cmd](args)
